@@ -1,654 +1,942 @@
 #!/usr/bin/env python3
 """THE WORLD IN ONE DAY - Saturday 28 November 2026 in one image.
-Stdlib-only deterministic PNG renderer. Draws on a 2048x2048 canvas and
-box-downscales to 1024x1024 for smooth anti-aliased output.
-Writes only to $MAKEFUN_OUTPUT_DIR/entry.png (default /output)."""
-import os, sys, zlib, struct, binascii
 
-SS = 2                      # supersample factor
-FW, FH = 1024, 1024         # final size
-W = FW * SS                 # canvas size
-NOISE = 1                   # grain amplitude (tuned for file-size band)
+Stdlib-only, deterministic. Renders at 2048x2048 and box-downscales to a
+smooth 1024x1024 PNG written to $MAKEFUN_OUTPUT_DIR/entry.png.
+V2: cleaner, lighter, flatter finish; bigger headlines; more air between tiers.
+"""
+import os, sys, zlib, struct
+from math import sqrt, sin, cos, pi
 
-CREAM = (247, 241, 227)
-PAPER = (252, 249, 240)
-INK = (26, 23, 18)
-RED = (179, 53, 43)
-DRED = (138, 34, 26)
-MUT = (110, 100, 84)
-LINE = (196, 186, 160)
-TAN = (228, 218, 192)
-SKY1 = (250, 214, 160)
-SKY2 = (198, 220, 235)
+S = 2                      # supersample factor
+W = H = 1024               # final size
+CW = CH = W * S            # canvas size
 
-CHIP = {
-    "OFFICIAL": (38, 64, 120),
-    "CONFIRMED": (34, 110, 60),
-    "REPORTED": (178, 116, 18),
-    "CLAIM": (128, 44, 110),
-    "PENDING": (92, 102, 118),
-    "FORECAST": (18, 118, 130),
+# ---------------------------------------------------------------- palette
+CREAM   = (250, 246, 233)
+PAPER   = (253, 251, 243)
+INK     = (26, 25, 22)
+GREY    = (96, 92, 84)
+LGREY   = (178, 172, 158)
+RED     = (178, 44, 34)
+DRED    = (140, 32, 24)
+BLUE    = (38, 74, 110)
+LBLUE   = (216, 232, 238)
+LAND    = (205, 222, 188)
+OCEAN   = (232, 240, 241)
+WHITE   = (255, 255, 255)
+GOLD    = (196, 148, 52)
+
+LBL_COL = {
+    'OFFICIAL':  (32, 80, 158),
+    'CONFIRMED': (46, 125, 50),
+    'REPORTED':  (168, 116, 36),
+    'CLAIM':     (122, 79, 158),
+    'PENDING':   (96, 125, 139),
+    'FORECAST':  (0, 131, 143),
 }
 
-buf = bytearray(bytes(CREAM) * (W * W))
-CLIP = [0, 0, FW, FH]
+# ---------------------------------------------------------------- canvas
+class CV:
+    def __init__(self, bg):
+        self.buf = bytearray(bytes(bg) * (CW * CH))
+    def _put(self, X, Y, col):
+        if 0 <= X < CW and 0 <= Y < CH:
+            i = (Y * CW + X) * 3
+            self.buf[i] = col[0]; self.buf[i+1] = col[1]; self.buf[i+2] = col[2]
+    def rect(self, x, y, w, h, col):
+        X0, Y0 = int(x*S), int(y*S)
+        X1, Y1 = int((x+w)*S), int((y+h)*S)
+        X0 = max(0, X0); Y0 = max(0, Y0); X1 = min(CW, X1); Y1 = min(CH, Y1)
+        if X1 <= X0 or Y1 <= Y0: return
+        row = bytes(col) * (X1 - X0)
+        for Y in range(Y0, Y1):
+            i = (Y * CW + X0) * 3
+            self.buf[i:i+len(row)] = row
+    def circle(self, cx, cy, r, col):
+        CX, CY, R = cx*S, cy*S, r*S
+        Y0, Y1 = int(CY-R), int(CY+R)+1
+        for Y in range(max(0, Y0), min(CH, Y1)):
+            dy = (Y + 0.5 - CY) / R
+            if abs(dy) >= 1: continue
+            dx = R * sqrt(1 - dy*dy)
+            X0, X1 = int(CX-dx), int(CX+dx)+1
+            X0 = max(0, X0); X1 = min(CW, X1)
+            if X1 <= X0: continue
+            row = bytes(col) * (X1 - X0)
+            i = (Y * CW + X0) * 3
+            self.buf[i:i+len(row)] = row
+    def poly(self, pts, col):
+        P = [(x*S, y*S) for x, y in pts]
+        ys = [p[1] for p in P]
+        Y0, Y1 = int(min(ys)), int(max(ys))+1
+        n = len(P)
+        for Y in range(max(0, Y0), min(CH, Y1)):
+            yy = Y + 0.5
+            xs = []
+            for i in range(n):
+                x1, y1 = P[i]; x2, y2 = P[(i+1) % n]
+                if (y1 <= yy < y2) or (y2 <= yy < y1):
+                    xs.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
+            xs.sort()
+            for k in range(0, len(xs)-1, 2):
+                X0, X1 = int(xs[k]), int(xs[k+1])+1
+                X0 = max(0, X0); X1 = min(CW, X1)
+                if X1 <= X0: continue
+                row = bytes(col) * (X1 - X0)
+                i = (Y * CW + X0) * 3
+                self.buf[i:i+len(row)] = row
+    def line(self, x1, y1, x2, y2, wdt, col):
+        # thick line drawn as stamped circles along the segment
+        dx, dy = x2-x1, y2-y1
+        dist = sqrt(dx*dx + dy*dy)
+        if dist == 0:
+            self.circle(x1, y1, wdt/2, col); return
+        steps = max(2, int(dist / (wdt*0.35)))
+        for i in range(steps+1):
+            t = i / steps
+            self.circle(x1 + dx*t, y1 + dy*t, wdt/2, col)
+    def frame(self, x, y, w, h, col, t=1.2):
+        self.rect(x, y, w, t, col); self.rect(x, y+h-t, w, t, col)
+        self.rect(x, y, t, h, col); self.rect(x+w-t, y, t, h, col)
 
-def _cx(v): return int(round(v * SS))
+cv = CV(CREAM)
 
-def rect(x, y, w, h, c):
-    x0 = max(_cx(x), _cx(CLIP[0])); y0 = max(_cy(y), _cy(CLIP[1]))
-    x1 = min(_cx(x + w), _cx(CLIP[2])); y1 = min(_cy(y + h), _cy(CLIP[3]))
-    if x1 <= x0 or y1 <= y0: return
-    row = bytes(c) * (x1 - x0)
-    n = len(row)
-    for yy in range(y0, y1):
-        i = (yy * W + x0) * 3
-        buf[i:i + n] = row
+def vgrad(x, y, w, h, c1, c2):
+    """Vertical gradient fill (final-scale coords)."""
+    Y0, Y1 = int(y*S), int((y+h)*S)
+    X0, X1 = int(x*S), int((x+w)*S)
+    X0 = max(0, X0); X1 = min(CW, X1)
+    span = max(1, Y1 - Y0)
+    for Y in range(max(0, Y0), min(CH, Y1)):
+        t = (Y - Y0) / span
+        col = bytes((int(c1[i] + (c2[i]-c1[i])*t) for i in range(3)))
+        row = col * (X1 - X0)
+        i = (Y * CW + X0) * 3
+        cv.buf[i:i+len(row)] = row
 
-def _cy(v): return int(round(v * SS))
-
-def grad(x, y, w, h, c1, c2):
-    y0 = _cy(y); y1 = _cy(y + h)
-    x0 = max(_cx(x), _cx(CLIP[0])); x1 = min(_cx(x + w), _cx(CLIP[2]))
-    if x1 <= x0: return
-    for yy in range(y0, y1):
-        if yy < _cy(CLIP[1]) or yy >= _cy(CLIP[3]): continue
-        t = (yy - y0) / max(1, (y1 - y0 - 1))
-        c = tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3))
-        row = bytes(c) * (x1 - x0)
-        i = (yy * W + x0) * 3
-        buf[i:i + len(row)] = row
-
-def circle(cx, cy, r, c):
-    x0 = max(_cx(cx - r), _cx(CLIP[0])); x1 = min(_cx(cx + r), _cx(CLIP[2]))
-    y0 = max(_cy(cy - r), _cy(CLIP[1])); y1 = min(_cy(cy + r), _cy(CLIP[3]))
-    ccx, ccy, rr = cx * SS, cy * SS, r * SS
-    bts = bytes(c)
-    for yy in range(y0, y1):
-        dy = yy - ccy
-        rem = rr * rr - dy * dy
-        if rem < 0: continue
-        dx = int(rem ** 0.5)
-        xa = max(int(ccx - dx), x0); xb = min(int(ccx + dx), x1)
-        if xb <= xa: continue
-        row = bts * (xb - xa)
-        i = (yy * W + xa) * 3
-        buf[i:i + len(row)] = row
-
-def poly(pts, c):
-    P = [(px * SS, py * SS) for px, py in pts]
-    ys = [p[1] for p in P]
-    y0 = max(int(min(ys)), _cy(CLIP[1])); y1 = min(int(max(ys)) + 1, _cy(CLIP[3]))
-    bts = bytes(c)
-    n = len(P)
-    for yy in range(y0, y1):
-        yc = yy + 0.5
-        xs = []
-        for i in range(n):
-            xa, ya = P[i]; xb, yb = P[(i + 1) % n]
-            if (ya <= yc < yb) or (yb <= yc < ya):
-                xs.append(xa + (yc - ya) * (xb - xa) / (yb - ya))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            xa = max(int(xs[i]), _cx(CLIP[0])); xb = min(int(xs[i + 1]), _cx(CLIP[2]))
-            if xb <= xa: continue
-            row = bts * (xb - xa)
-            j = (yy * W + xa) * 3
-            buf[j:j + len(row)] = row
-
-def line(x1, y1, x2, y2, c, th=1.2):
-    steps = int(max(abs(x2 - x1), abs(y2 - y1)) * SS) + 1
-    for i in range(steps + 1):
-        t = i / steps
-        rect(x1 + (x2 - x1) * t - th / 2, y1 + (y2 - y1) * t - th / 2, th, th, c)
-
-# ---------------- font (5x7) ----------------
-F = {
-"A":"01110 10001 10001 11111 10001 10001 10001","B":"11110 10001 10001 11110 10001 10001 11110",
-"C":"01110 10001 10000 10000 10000 10001 01110","D":"11100 10010 10001 10001 10001 10010 11100",
-"E":"11111 10000 10000 11110 10000 10000 11111","F":"11111 10000 10000 11110 10000 10000 10000",
-"G":"01110 10001 10000 10111 10001 10001 01111","H":"10001 10001 10001 11111 10001 10001 10001",
-"I":"01110 00100 00100 00100 00100 00100 01110","J":"00111 00010 00010 00010 00010 10010 01100",
-"K":"10001 10010 10100 11000 10100 10010 10001","L":"10000 10000 10000 10000 10000 10000 11111",
-"M":"10001 11011 10101 10101 10001 10001 10001","N":"10001 10001 11001 10101 10011 10001 10001",
-"O":"01110 10001 10001 10001 10001 10001 01110","P":"11110 10001 10001 11110 10000 10000 10000",
-"Q":"01110 10001 10001 10001 10101 10010 01101","R":"11110 10001 10001 11110 10100 10010 10001",
-"S":"01111 10000 10000 01110 00001 00001 11110","T":"11111 00100 00100 00100 00100 00100 00100",
-"U":"10001 10001 10001 10001 10001 10001 01110","V":"10001 10001 10001 10001 10001 01010 00100",
-"W":"10001 10001 10001 10101 10101 10101 01010","X":"10001 01010 00100 00100 00100 01010 10001",
-"Y":"10001 01010 00100 00100 00100 00100 00100","Z":"11111 00001 00010 00100 01000 10000 11111",
-"0":"01110 10001 10011 10101 11001 10001 01110","1":"00100 01100 00100 00100 00100 00100 01110",
-"2":"01110 10001 00001 00010 00100 01000 11111","3":"11111 00010 00100 00010 00001 10001 01110",
-"4":"00010 00110 01010 10010 11111 00010 00010","5":"11111 10000 11110 00001 00001 10001 01110",
-"6":"00110 01000 10000 11110 10001 10001 01110","7":"11111 00001 00010 00100 01000 01000 01000",
-"8":"01110 10001 10001 01110 10001 10001 01110","9":"01110 10001 10001 01111 00001 00010 01100",
-" ":"00000 00000 00000 00000 00000 00000 00000",".":"00000 00000 00000 00000 00000 01100 01100",
-",":"00000 00000 00000 00000 01100 00100 01000","'":"00100 00100 01000 00000 00000 00000 00000",
-":":"00000 01100 01100 00000 01100 01100 00000",";":"00000 01100 01100 00000 01100 00100 01000",
-"!":"00100 00100 00100 00100 00100 00000 00100","?":"01110 10001 00001 00110 00100 00000 00100",
-"-":"00000 00000 00000 01110 00000 00000 00000","$":"00100 01111 10100 01110 00101 11110 00100",
-"%":"11001 11010 00010 00100 01000 01011 10011","&":"01100 10010 10100 01000 10101 10010 01101",
-"/":"00001 00010 00010 00100 01000 01000 10000","(":"00010 00100 01000 01000 01000 00100 00010",
-")":"01000 00100 00010 00010 00010 00100 01000","+":"00000 00100 00100 01110 00100 00100 00000",
-"~":"00000 00000 01001 10110 00000 00000 00000","*":"00000 00100 10101 01110 10101 00100 00000",
-"\u00b7":"00000 00000 00000 01100 01100 00000 00000",
+# ---------------------------------------------------------------- font
+# Stroke font on a 0..10 x 0..14 grid (cap top y=2, baseline y=12).
+# Strokes are encoded as char pairs; values 0-9 then a=10..e=14.
+# A stroke starting with 'C' is a filled circle: C cx cy r.
+_V = {c: i for i, c in enumerate('0123456789abcde')}
+GLYPHS = {
+'A': "0c52ac;3878", 'B': "121c;126284866717;1777999b7c1c",
+'C': "9472422315192b4c7c9a", 'D': "121c;1262949a6c1c",
+'E': "92121c9c;1777", 'F': "92121c;1777",
+'G': "9472422315192b4c7c9a;9c9868", 'H': "121c;929c;1797",
+'I': "525c;2282;2c8c", 'J': "929a8c5c2b29",
+'K': "121c;9217;269c", 'L': "121c9c",
+'M': "1c1257929c", 'N': "1c129c92",
+'O': "5182a5a98c5d2c09052951", 'P': "1c127294967717",
+'Q': "5182a5a98c5d2c09052951;6aad", 'R': "1c127294967717;579c",
+'S': "93724223253778899b6c3c1b", 'T': "1292;525c",
+'U': "121a3c7c9a92", 'V': "125c92", 'W': "123c557c92",
+'X': "129c;921c", 'Y': "125792;575c", 'Z': "12921c9c",
+'a': "886636181a3c6c8a;868c", 'b': "121c;183666888a6c3c1a",
+'c': "876636181a3c6c8b", 'd': "828c;886636181a3c6c8a",
+'e': "1989876636181a3c6c8b", 'f': "7352434c;2666",
+'é': "1989876636181a3c6c8b;4472", 'ñ': "1c16;183666888c;1432547694",
+'g': "886636181a3c6c8a;868d7e4e2d", 'h': "121c;193666888c",
+'i': "565c;C531", 'j': "565d4e2e;C531",
+'k': "121c;861a;398c", 'l': "525c",
+'m': "1c16;1836575c;5876979c", 'n': "1c16;183666888c",
+'o': "5687998b5c2b192756", 'p': "1e16;183666888a6c3c1a",
+'q': "8e86;886636181a3c6c8a", 'r': "2c26;284676",
+'s': "87663627298a8b6c3c1b", 't': "535b6c8c;2686",
+'u': "161a3c6c898c;868c", 'v': "165c96", 'w': "163c587c96",
+'x': "169c;961c", 'y': "165b;965b5d4e2d", 'z': "16961c9c",
+'0': "5283968b5c2b162352", '1': "34626c;3c9c",
+'2': "24427294961c9c", '3': "234272948657;57889a7c4c2b",
+'4': "7c721999", '5': "82222666989a7c3c1b",
+'6': "836232151a3c6c9a98763618", '7': "12924c",
+'8': "5736243272847657;57889a7c3c1a2857",
+'9': "2b4c7c999472421416387896",
+'.': "C5c1", ',': "5c4e", ':': "C561;C5b1", ';': "C561;5b4d",
+"'": "5255", '-': "2888", '–': "1898", '—': "08a8",
+'·': "C581", '•': "C582",
+'$': "93724223253778899b6c3c1b;515d", '%': "1b93;C342;C792",
+'°': "C542", '+': "545a;2787", '/': "2c82",
+'(': "7245497c", ')': "3265693c", '!': "5259;C5c1",
+'?': "2442729487585a;C5c1", '"': "3235;7275",
+'#': "423c;726c;1595;1999", '~': "1836587a98",
+'&': "836243359b7c4c2a284686",
+'É': "92121c9c;1777;4160", 'á': "886636181a3c6c8a;868c;4472",
+'í': "565c;C531;4462", '…': "C3c1;C6c1;C9c1",
 }
-GLYPH = {k: v.split() for k, v in F.items()}
+WIDTH = {'i':6,'j':6,'l':6,'I':7,' ':5,'.':5,',':5,':':5,';':5,"'":4,
+         '!':5,'·':5,'•':5,'m':11,'w':11,'M':11,'W':11,'…':13,'f':7,
+         't':7,'r':7,'%':12,'&':10,'#':10}
+def adv_units(ch):
+    return WIDTH.get(ch, 10) + 1.6
 
-def tw(s, u):
-    return (len(s) * 6 - 1) * u if s else 0
+def _parse(spec):
+    strokes = []
+    for part in spec.split(';'):
+        if part.startswith('C'):
+            strokes.append(('C', _V[part[1]], _V[part[2]], _V[part[3]]))
+        else:
+            pts = [(_V[part[i]], _V[part[i+1]]) for i in range(0, len(part), 2)]
+            strokes.append(('P', pts))
+    return strokes
+PARSED = {ch: _parse(spec) for ch, spec in GLYPHS.items()}
 
-def text(x, y, s, u, c, bold=False, align="l"):
-    s = s.upper()
-    w = tw(s, u)
-    if align == "c": x -= w / 2
-    elif align == "r": x -= w
+XF = 0.62   # horizontal condense factor: narrow newspaper-style letterforms
+_tile_cache = {}
+def glyph_tile(ch, size, bold):
+    key = (ch, round(size*2), bold)
+    if key in _tile_cache:
+        return _tile_cache[key]
+    if ch not in PARSED:
+        ch = '?'
+    unit = size / 10.0 * S            # device px per grid unit (vertical)
+    unitx = unit * XF                 # condensed horizontal unit
+    r = unit * (0.95 if bold else 0.62)
+    pad = int(r + 2)
+    tw = int(adv_units(ch) * unitx) + 2*pad
+    th = int(14 * unit) + 2*pad
+    mask = bytearray(tw * th)
+    def stamp(cx, cy, rr):
+        Y0, Y1 = int(cy-rr), int(cy+rr)+1
+        for Y in range(max(0, Y0), min(th, Y1)):
+            dy = (Y + 0.5 - cy) / rr
+            if abs(dy) >= 1: continue
+            dx = rr * sqrt(1 - dy*dy)
+            X0, X1 = int(cx-dx), int(cx+dx)+1
+            for X in range(max(0, X0), min(tw, X1)):
+                mask[Y*tw + X] = 255
+    for st in PARSED[ch]:
+        if st[0] == 'C':
+            _, gx, gy, gr = st
+            stamp(pad + gx*unitx, pad + (gy-2)*unit, gr*unit + r*0.6)
+        else:
+            pts = [(pad + gx*unitx, pad + (gy-2)*unit) for gx, gy in st[1]]
+            for i in range(len(pts)-1):
+                x1, y1 = pts[i]; x2, y2 = pts[i+1]
+                d = sqrt((x2-x1)**2 + (y2-y1)**2)
+                steps = max(1, int(d / (r*0.5)))
+                for k in range(steps+1):
+                    t = k / steps
+                    stamp(x1 + (x2-x1)*t, y1 + (y2-y1)*t, r)
+    tile = (mask, tw, th, pad)
+    _tile_cache[key] = tile
+    return tile
+
+def measure(text, size, bold=False, spacing=0.0):
+    unit = size / 10.0 * XF
+    w = 0.0
+    for ch in text:
+        w += adv_units(ch) * unit + spacing
+    return w - (spacing if text else 0)
+
+def text(x, y, s, size, col, bold=False, align='l', spacing=0.0):
+    """Draw text with cap-top at y. align: 'l', 'c' (x is centre), 'r'."""
+    s = s.replace('’', "'").replace('‘', "'").replace('“', '"').replace('”', '"')
+    w = measure(s, size, bold, spacing)
+    if align == 'c': x -= w/2
+    elif align == 'r': x -= w
+    unit = size / 10.0 * XF
     cx = x
+    buf = cv.buf
     for ch in s:
-        g = GLYPH.get(ch, GLYPH[" "])
-        for r in range(7):
-            row = g[r]
-            for col in range(5):
-                if row[col] == "1":
-                    rect(cx + col * u, y + r * u, u, u, c)
-                    if bold: rect(cx + col * u + u * 0.45, y + r * u, u, u, c)
-        cx += 6 * u
+        if ch != ' ':
+            mask, tw, th, pad = glyph_tile(ch, size, bold)
+            DX = int(cx*S) - pad
+            DY = int(y*S) - pad
+            for ty in range(th):
+                Y = DY + ty
+                if Y < 0 or Y >= CH: continue
+                base_m = ty * tw
+                base_c = (Y * CW + DX) * 3
+                for tx in range(tw):
+                    if mask[base_m + tx]:
+                        X = DX + tx
+                        if 0 <= X < CW:
+                            i = base_c + tx*3
+                            buf[i] = col[0]; buf[i+1] = col[1]; buf[i+2] = col[2]
+        cx += adv_units(ch) * unit + spacing
     return w
 
-def wrap(s, n):
-    out, cur = [], ""
-    for wd in s.split():
-        if len(cur) + (1 if cur else 0) + len(wd) <= n: cur = (cur + " " + wd).strip()
-        else: out.append(cur); cur = wd
-    if cur: out.append(cur)
-    return out
+def wrap(s, size, bold, maxw, spacing=0.0):
+    words = s.split()
+    lines, cur = [], ''
+    for wd in words:
+        trial = (cur + ' ' + wd) if cur else wd
+        if measure(trial, size, bold, spacing) <= maxw or not cur:
+            cur = trial
+        else:
+            lines.append(cur); cur = wd
+    if cur: lines.append(cur)
+    return lines
 
-def para(x, y, s, u, c, maxc, lh, bold=False, maxlines=99):
-    for i, ln in enumerate(wrap(s, maxc)[:maxlines]):
-        text(x, y + i * lh, ln, u, c, bold)
-    return y + min(len(wrap(s, maxc)), maxlines) * lh
-
-def set_clip(x, y, w, h):
-    CLIP[0], CLIP[1], CLIP[2], CLIP[3] = x, y, x + w, y + h
-
-def no_clip():
-    CLIP[0], CLIP[1], CLIP[2], CLIP[3] = 0, 0, FW, FH
-
-def box(x, y, w, h, fill=PAPER, edge=LINE):
-    rect(x, y, w, h, fill)
-    rect(x, y, w, 1.2, edge); rect(x, y + h - 1.2, w, 1.2, edge)
-    rect(x, y, 1.2, h, edge); rect(x + w - 1.2, y, 1.2, h, edge)
-
-def chip(x, y, label, u=1.05):
-    w = tw(label, u) + 8
-    rect(x, y, w, 7 * u + 3.5, CHIP[label])
-    text(x + 4, y + 1.8, label, u, (255, 255, 255), True)
+def chip(x, y, label, size=7.5):
+    col = LBL_COL[label]
+    w = measure(label, size, True) + 9
+    cv.rect(x, y, w, size + 6.5, col)
+    text(x + 4.5, y + 3.2, label, size, WHITE, bold=True)
     return w
 
-def badge(x, y, n):
-    circle(x, y, 9, DRED)
+def pin_badge(cx, cy, n, r=8.5):
+    cv.circle(cx, cy, r, RED)
     s = str(n)
-    text(x - tw(s, 1.5) / 2, y - 5.2, s, 1.5, (255, 255, 255), True)
+    text(cx, cy - 5.2, s, 10.5 if n < 10 else 9.0, WHITE, bold=True, align='c')
 
-# ---------------- scenes ----------------
-def sc_hero(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (246, 205, 150), (214, 226, 232))
-    circle(x + w * 0.80, y + h * 0.30, 13, (250, 226, 150))
-    poly([(x, y + h * 0.52), (x + w * 0.22, y + h * 0.30), (x + w * 0.42, y + h * 0.52)], (128, 118, 132))
-    poly([(x + w * 0.30, y + h * 0.52), (x + w * 0.55, y + h * 0.26), (x + w * 0.80, y + h * 0.52)], (108, 100, 118))
-    poly([(x + w * 0.62, y + h * 0.52), (x + w * 0.85, y + h * 0.34), (x + w, y + h * 0.52)], (122, 112, 126))
-    rect(x, y + h * 0.52, w, h * 0.48, (196, 178, 128))
-    rect(x, y + h * 0.60, w, h * 0.40, (172, 160, 110))
-    # blast cloud beside school
-    bx, by = x + w * 0.60, y + h * 0.50
-    for dx, dy, r, c in [(0, 0, 13, (120, 110, 100)), (10, -8, 16, (140, 130, 118)), (24, -16, 19, (158, 148, 134)),
-                         (36, -26, 22, (172, 162, 146)), (48, -38, 24, (186, 176, 160)), (16, 2, 11, (105, 96, 88)),
-                         (30, -6, 14, (146, 136, 122))]:
-        circle(bx + dx, by + dy, r, c)
-    circle(bx + 2, by + 4, 8, (240, 150, 60)); circle(bx + 2, by + 4, 4.5, (250, 190, 90))
-    # schoolhouse
-    sx, sy = x + w * 0.16, y + h * 0.56
-    rect(sx, sy, 74, 30, (238, 232, 216)); poly([(sx - 5, sy), (sx + 37, sy - 16), (sx + 79, sy)], (150, 60, 48))
-    rect(sx + 30, sy + 12, 12, 18, (90, 70, 55)); rect(sx + 8, sy + 8, 11, 11, (120, 160, 190)); rect(sx + 55, sy + 8, 11, 11, (120, 160, 190))
-    line(sx + 37, sy - 16, sx + 37, sy - 27, INK, 1.2); rect(sx + 37, sy - 27, 13, 8, RED)
-    # depot shed
-    rect(x + w * 0.47, y + h * 0.60, 40, 22, (150, 138, 120)); poly([(x + w * 0.47 - 3, y + h * 0.60), (x + w * 0.47 + 20, y + h * 0.60 - 9), (x + w * 0.47 + 43, y + h * 0.60)], (110, 100, 88))
-    # road + ambulance
-    rect(x, y + h * 0.86, w, h * 0.14, (120, 112, 100))
-    ax, ay = x + w * 0.30, y + h * 0.74
-    rect(ax, ay, 44, 15, (245, 245, 245)); rect(ax + 32, ay + 4, 12, 11, (235, 235, 235))
-    rect(ax + 19, ay + 3, 4, 10, RED); rect(ax + 17, ay + 5.5, 8, 3, RED)
-    circle(ax + 10, ay + 16, 4, INK); circle(ax + 36, ay + 16, 4, INK)
+# ---------------------------------------------------------------- scenes
+def scene_frame(x, y, w, h, sky):
+    top = tuple(min(255, c+13) for c in sky)
+    bot = tuple(max(0, c-15) for c in sky)
+    vgrad(x, y, w, h, top, bot)
+
+def sc_lead(x, y, w, h):
+    scene_frame(x, y, w, h, (219, 233, 240))
+    # distant mountains
+    cv.poly([(x, y+h*0.62), (x+w*0.16, y+h*0.30), (x+w*0.30, y+h*0.55),
+             (x+w*0.44, y+h*0.26), (x+w*0.58, y+h*0.58), (x+w*0.70, y+h*0.40),
+             (x+w, y+h*0.60), (x+w, y+h), (x, y+h)], (168, 186, 196))
+    cv.poly([(x, y+h*0.78), (x+w, y+h*0.72), (x+w, y+h), (x, y+h)], (196, 198, 160))
+    # depot (right)
+    dx, dy = x+w*0.60, y+h*0.52
+    cv.rect(dx, dy, w*0.20, h*0.30, (128, 130, 128))
+    cv.poly([(dx-3, dy), (dx+w*0.10, dy-h*0.12), (dx+w*0.20+3, dy)], (96, 96, 96))
+    cv.rect(dx+w*0.07, dy+h*0.10, w*0.06, h*0.20, (84, 84, 84))
+    # blast cloud above depot
+    bx, by = dx + w*0.10, dy - h*0.16
+    for ox, oy, rr in [(-16, 4, 11), (-6, -4, 14), (6, -6, 15), (16, 2, 12),
+                       (0, 4, 13), (-11, -9, 9), (11, -11, 9)]:
+        cv.circle(bx+ox, by+oy, rr, (148, 148, 146))
+    for ox, oy, rr in [(-4, 0, 7), (5, -2, 6), (0, 5, 5)]:
+        cv.circle(bx+ox, by+oy, rr, (232, 138, 60))
+    cv.circle(bx, by, 3.4, (250, 196, 90))
+    # schoolhouse (left)
+    sx, sy = x+w*0.08, y+h*0.50
+    cv.rect(sx, sy, w*0.26, h*0.32, (246, 238, 214))
+    cv.poly([(sx-4, sy), (sx+w*0.13, sy-h*0.17), (sx+w*0.26+4, sy)], (172, 74, 52))
+    cv.rect(sx+w*0.105, sy+h*0.13, w*0.05, h*0.19, (110, 74, 48))
+    cv.rect(sx+w*0.03, sy+h*0.08, w*0.045, h*0.09, (120, 160, 190))
+    cv.rect(sx+w*0.185, sy+h*0.08, w*0.045, h*0.09, (120, 160, 190))
+    # flag pole + flag
+    fx = sx + w*0.13
+    cv.line(fx, sy-h*0.15, fx, sy-h*0.40, 1.6, INK)
+    cv.poly([(fx, sy-h*0.40), (fx+w*0.055, sy-h*0.365), (fx, sy-h*0.33)], RED)
+    # ambulance (bottom right)
+    ax, ay = x+w*0.66, y+h*0.70
+    cv.rect(ax, ay, w*0.24, h*0.17, WHITE)
+    cv.poly([(ax+w*0.24, ay+h*0.05), (ax+w*0.30, ay+h*0.11), (ax+w*0.30, ay+h*0.17),
+             (ax+w*0.24, ay+h*0.17)], WHITE)
+    cv.rect(ax+w*0.245, ay+h*0.065, w*0.04, h*0.05, (120, 160, 190))
+    cv.rect(ax+w*0.10, ay+h*0.045, w*0.018, h*0.075, RED)
+    cv.rect(ax+w*0.071, ay+h*0.066, w*0.075, h*0.018, RED)
+    cv.circle(ax+w*0.06, ay+h*0.185, 4.2, INK)
+    cv.circle(ax+w*0.24, ay+h*0.185, 4.2, INK)
     # scattered schoolbags
-    for dx, c in [(0, RED), (14, (40, 90, 170)), (28, (40, 140, 80)), (44, (230, 160, 40))]:
-        rect(x + w * 0.08 + dx, y + h * 0.70, 8, 6, c)
-    no_clip()
+    for bx2, by2, c in [(x+w*0.06, y+h*0.86, RED), (x+w*0.16, y+h*0.90, BLUE),
+                        (x+w*0.42, y+h*0.88, GOLD)]:
+        cv.rect(bx2, by2, 11, 8, c)
+        cv.rect(bx2+3, by2-2.5, 5, 3, c)
 
 def sc_balloon(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (170, 205, 235), (225, 238, 248))
-    for i, bh in enumerate([16, 24, 13, 20]):
-        rect(x + 6 + i * 22, y + h - bh, 16, bh, (120, 130, 145))
-    circle(x + w * 0.52, y + h * 0.36, 17, (225, 90, 70))
-    circle(x + w * 0.52, y + h * 0.36, 17, (225, 90, 70))
-    poly([(x + w * 0.52 - 17, y + h * 0.36), (x + w * 0.52, y + h * 0.36 + 15), (x + w * 0.52 + 17, y + h * 0.36)], (200, 70, 55))
-    rect(x + w * 0.52 - 12, y + h * 0.36 - 17, 24, 34, (240, 170, 60))
-    line(x + w * 0.52 - 8, y + h * 0.36 + 13, x + w * 0.52 - 3, y + h * 0.36 + 24, INK, 1)
-    line(x + w * 0.52 + 8, y + h * 0.36 + 13, x + w * 0.52 + 3, y + h * 0.36 + 24, INK, 1)
-    rect(x + w * 0.52 - 5, y + h * 0.36 + 24, 10, 6, (120, 85, 50))
-    for i in range(9):
-        circle(x + 12 + i * 16, y + h - 4, 2.2, (70, 70, 90))
-    no_clip()
+    scene_frame(x, y, w, h, (206, 226, 238))
+    for bx, bw, bh, c in [(0.02, 0.16, 0.52, (148, 164, 178)), (0.20, 0.13, 0.40, (168, 182, 194)),
+                          (0.70, 0.15, 0.58, (148, 164, 178)), (0.87, 0.12, 0.44, (168, 182, 194))]:
+        cv.rect(x+w*bx, y+h*(1-bh), w*bw, h*bh, c)
+    # giant balloon: vertical colour bands clipped to the circle
+    cx, cy = x+w*0.50, y+h*0.40
+    r = h*0.30
+    cv.circle(cx, cy, r, (244, 240, 228))
+    def band(f0, f1, col):
+        pts = []
+        for i in range(9):
+            xx = cx + (f0 + (f1-f0)*i/8) * r
+            yy = cy - sqrt(max(0.0, r*r - (xx-cx)*(xx-cx)))
+            pts.append((xx, yy))
+        for i in range(8, -1, -1):
+            xx = cx + (f0 + (f1-f0)*i/8) * r
+            yy = cy + sqrt(max(0.0, r*r - (xx-cx)*(xx-cx)))
+            pts.append((xx, yy))
+        cv.poly(pts, col)
+    band(-1.0, -0.52, (196, 60, 50))
+    band(-0.16, 0.16, (52, 96, 160))
+    band(0.52, 1.0, (196, 60, 50))
+    # basket + ropes
+    cv.line(cx-h*0.16, cy+h*0.24, cx-4, cy+h*0.40, 1.1, INK)
+    cv.line(cx+h*0.16, cy+h*0.24, cx+4, cy+h*0.40, 1.1, INK)
+    cv.rect(cx-6, cy+h*0.40, 12, 7, (140, 100, 60))
+    # crowd dots
+    for i in range(14):
+        cv.circle(x + 8 + i*(w-16)/13, y+h-4.5, 2.2, INK)
 
 def sc_drones(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (16, 22, 44), (44, 54, 84))
-    poly([(x + w * 0.18, y + h), (x + w * 0.34, y + h * 0.18), (x + w * 0.44, y + h)], (90, 110, 140))
-    poly([(x + w * 0.78, y + h), (x + w * 0.60, y + h * 0.30), (x + w * 0.50, y + h)], (70, 88, 118))
-    for i, bh in enumerate([13, 19, 10, 16, 12]):
-        rect(x + 4 + i * 29, y + h - bh, 20, bh, (8, 10, 20))
-    for dx, dy in [(0.22, 0.22), (0.45, 0.14), (0.66, 0.26), (0.84, 0.16)]:
-        dxp, dyp = x + w * dx, y + h * dy
-        line(dxp - 6, dyp, dxp + 6, dyp, (200, 205, 215), 1.4)
-        line(dxp, dyp - 4, dxp, dyp + 4, (200, 205, 215), 1.4)
-        circle(dxp, dyp, 1.8, RED)
-    circle(x + w * 0.88, y + h * 0.14, 4, (235, 238, 220))
-    no_clip()
+    scene_frame(x, y, w, h, (30, 38, 58))
+    # searchlight beams
+    cv.poly([(x+w*0.16, y+h), (x+w*0.52, y+h*0.10), (x+w*0.60, y+h*0.14), (x+w*0.30, y+h)], (214, 206, 150))
+    cv.poly([(x+w*0.86, y+h), (x+w*0.42, y+h*0.16), (x+w*0.48, y+h*0.22), (x+w*0.98, y+h)], (196, 190, 138))
+    # city silhouette
+    for bx, bw, bh in [(0.0, 0.18, 0.30), (0.16, 0.14, 0.42), (0.32, 0.16, 0.26),
+                       (0.55, 0.15, 0.38), (0.72, 0.13, 0.28), (0.86, 0.14, 0.34)]:
+        cv.rect(x+w*bx, y+h*(1-bh), w*bw, h*bh, (12, 15, 24))
+    for i in range(10):
+        cv.rect(x + 6 + i*(w-14)/9, y+h*0.80, 2.2, 2.2, (250, 214, 120))
+    # drones
+    for dx, dy, s in [(0.30, 0.26, 1.0), (0.55, 0.18, 0.8), (0.74, 0.32, 0.9), (0.44, 0.38, 0.65)]:
+        cx, cy = x+w*dx, y+h*dy
+        cv.line(cx-6*s, cy-3*s, cx+6*s, cy+3*s, 1.6, (230, 230, 225))
+        cv.line(cx-6*s, cy+3*s, cx+6*s, cy-3*s, 1.6, (230, 230, 225))
+        cv.circle(cx, cy, 1.8*s, (240, 90, 70))
 
 def sc_clinic(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (214, 200, 168), (232, 220, 190))
-    rect(x, y + h * 0.72, w, h * 0.28, (196, 178, 140))
-    poly([(x + w * 0.30, y + h * 0.18), (x + w * 0.12, y + h * 0.74), (x + w * 0.48, y + h * 0.74)], (242, 240, 234))
-    poly([(x + w * 0.30, y + h * 0.18), (x + w * 0.30, y + h * 0.74), (x + w * 0.48, y + h * 0.74)], (228, 224, 214))
-    rect(x + w * 0.30 - 2, y + h * 0.38, 4, 13, RED); rect(x + w * 0.30 - 6.5, y + h * 0.38 + 4.5, 13, 4, RED)
-    ax, ay = x + w * 0.60, y + h * 0.60
-    rect(ax, ay, 46, 14, (245, 245, 245)); rect(ax + 34, ay + 3, 12, 11, (238, 238, 238))
-    rect(ax + 8, ay + 3, 4, 10, RED); rect(ax + 6, ay + 5.5, 8, 3, RED)
-    circle(ax + 9, ay + 15, 3.6, INK); circle(ax + 37, ay + 15, 3.6, INK)
-    no_clip()
+    scene_frame(x, y, w, h, (226, 232, 226))
+    cv.rect(x, y+h*0.78, w, h*0.22, (188, 196, 176))
+    # tent
+    tx, ty = x+w*0.10, y+h*0.22
+    cv.poly([(tx, ty+h*0.56), (tx+w*0.30, ty), (tx+w*0.60, ty+h*0.56)], (233, 226, 198))
+    cv.line(tx, ty+h*0.56, tx+w*0.30, ty, 1.3, (150, 144, 124))
+    cv.line(tx+w*0.30, ty, tx+w*0.60, ty+h*0.56, 1.3, (150, 144, 124))
+    cv.poly([(tx+w*0.24, ty+h*0.56), (tx+w*0.30, ty+h*0.26), (tx+w*0.36, ty+h*0.56)], (120, 120, 116))
+    cv.rect(tx+w*0.285, ty+h*0.10, w*0.03, h*0.13, RED)
+    cv.rect(tx+w*0.262, ty+h*0.135, w*0.075, h*0.045, RED)
+    # ambulance
+    ax, ay = x+w*0.62, y+h*0.52
+    cv.rect(ax, ay, w*0.30, h*0.24, WHITE)
+    cv.rect(ax+w*0.115, ay+h*0.05, w*0.028, h*0.13, RED)
+    cv.rect(ax+w*0.093, ay+h*0.083, w*0.072, h*0.028, RED)
+    cv.circle(ax+w*0.07, ay+h*0.27, 3.4, INK)
+    cv.circle(ax+w*0.24, ay+h*0.27, 3.4, INK)
 
 def sc_myanmar(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (186, 214, 190), (226, 234, 205))
-    poly([(x, y + h * 0.62), (x + w * 0.35, y + h * 0.30), (x + w * 0.65, y + h * 0.62)], (110, 146, 96))
-    poly([(x + w * 0.45, y + h * 0.62), (x + w * 0.75, y + h * 0.36), (x + w, y + h * 0.62)], (96, 132, 84))
-    rect(x, y + h * 0.62, w, h * 0.38, (140, 164, 108))
-    for hx in [0.16, 0.30]:
-        rect(x + w * hx, y + h * 0.60, 17, 10, (168, 138, 100))
-        poly([(x + w * hx - 2, y + h * 0.60), (x + w * hx + 8.5, y + h * 0.60 - 7), (x + w * hx + 19, y + h * 0.60)], (120, 92, 60))
-    for dx, dy, r in [(0, 0, 7), (8, -7, 9), (17, -13, 11)]:
-        circle(x + w * 0.74 + dx, y + h * 0.52 + dy, r, (130, 126, 118))
-    poly([(x + w * 0.08, y + h * 0.16), (x + w * 0.20, y + h * 0.20), (x + w * 0.08, y + h * 0.24)], (70, 74, 80))
-    no_clip()
+    scene_frame(x, y, w, h, (232, 224, 198))
+    cv.rect(x, y+h*0.76, w, h*0.24, (176, 186, 148))
+    # hall with bunting
+    hx, hy = x+w*0.08, y+h*0.38
+    cv.rect(hx, hy, w*0.44, h*0.38, (246, 240, 220))
+    cv.poly([(hx-3, hy), (hx+w*0.22, hy-h*0.16), (hx+w*0.44+3, hy)], (150, 96, 60))
+    for i in range(5):
+        cv.circle(hx + 6 + i*w*0.085, hy + 4 + (i % 2)*2, 2.4,
+                  [RED, GOLD, BLUE, (46, 125, 50), RED][i])
+    # jet
+    jx, jy = x+w*0.72, y+h*0.20
+    cv.poly([(jx-14, jy+3), (jx+12, jy-3), (jx+16, jy), (jx+12, jy+4), (jx-8, jy+5)], (90, 96, 104))
+    cv.poly([(jx-12, jy+2), (jx-16, jy-6), (jx-9, jy+1)], (90, 96, 104))
+    # smoke
+    for ox, oy, rr in [(0, 0, 6), (8, -5, 8), (17, -8, 6)]:
+        cv.circle(x+w*0.66+ox, y+h*0.52+oy, rr, (150, 148, 142))
 
 def sc_missiles(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (70, 60, 96), (214, 140, 96))
-    for i, bh in enumerate([15, 22, 12, 19, 14, 21]):
-        rect(x + 3 + i * 25, y + h - bh, 18, bh, (40, 36, 52))
-        rect(x + 7 + i * 25, y + h - bh + 4, 3, 3, (250, 210, 110))
-    for t in range(21):
-        tt = t / 20
-        rect(x + w * (0.06 + 0.5 * tt), y + h * (0.62 - 0.44 * tt + 0.18 * tt * tt), 2.2, 2.2, (250, 230, 200))
-        rect(x + w * (0.94 - 0.42 * tt), y + h * (0.66 - 0.40 * tt + 0.14 * tt * tt), 2.2, 2.2, (255, 190, 130))
-    sx, sy = x + w * 0.56, y + h * 0.24
+    scene_frame(x, y, w, h, (34, 42, 66))
+    for bx, bw, bh in [(0.0, 0.2, 0.30), (0.22, 0.16, 0.44), (0.42, 0.18, 0.34),
+                       (0.64, 0.15, 0.48), (0.82, 0.18, 0.30)]:
+        cv.rect(x+w*bx, y+h*(1-bh), w*bw, h*bh, (14, 18, 30))
+    for i in range(8):
+        cv.rect(x + 8 + i*(w-16)/7, y+h*0.86, 2, 2, (250, 214, 120))
+    # missile arcs
+    cv.line(x+w*0.06, y+h*0.10, x+w*0.40, y+h*0.42, 1.6, (240, 160, 90))
+    cv.line(x+w*0.98, y+h*0.08, x+w*0.62, y+h*0.40, 1.6, (240, 160, 90))
+    cv.line(x+w*0.50, y+h*0.96, x+w*0.44, y+h*0.48, 1.6, (220, 230, 240))
+    # burst
+    bx, by = x+w*0.44, y+h*0.44
     for a in range(8):
-        import math
-        line(sx, sy, sx + 8 * math.cos(a * 0.785), sy + 8 * math.sin(a * 0.785), (255, 220, 130), 1.3)
-    circle(sx, sy, 2.6, (255, 240, 190))
-    no_clip()
+        ang = a * pi / 4
+        cv.line(bx, by, bx + 7*cos(ang), by + 7*sin(ang), 1.5, (250, 214, 120))
+    cv.circle(bx, by, 2.6, (250, 226, 150))
 
-def sc_lax(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (168, 198, 224), (220, 232, 242))
-    rect(x, y + h * 0.70, w, h * 0.30, (96, 100, 108))
-    for i in range(6):
-        rect(x + 8 + i * 26, y + h * 0.83, 13, 2.4, (240, 240, 240))
-    poly([(x + w * 0.30, y + h * 0.52), (x + w * 0.62, y + h * 0.40), (x + w * 0.66, y + h * 0.46), (x + w * 0.40, y + h * 0.58)], (235, 238, 242))
-    poly([(x + w * 0.52, y + h * 0.44), (x + w * 0.60, y + h * 0.28), (x + w * 0.64, y + h * 0.30), (x + w * 0.58, y + h * 0.46)], (200, 60, 50))
-    rect(x + w * 0.06, y + h * 0.10, 34, 26, (196, 224, 238))
-    rect(x + w * 0.06, y + h * 0.10, 34, 2, (240, 248, 252)); rect(x + w * 0.06, y + h * 0.10, 2, 26, (240, 248, 252))
-    line(x + w * 0.06 + 4, y + h * 0.12, x + w * 0.06 + 16, y + h * 0.24, (250, 252, 255), 1.1)
-    line(x + w * 0.06 + 16, y + h * 0.24, x + w * 0.06 + 10, y + h * 0.33, (250, 252, 255), 1.1)
-    line(x + w * 0.06 + 16, y + h * 0.24, x + w * 0.06 + 28, y + h * 0.30, (250, 252, 255), 1.1)
-    no_clip()
+def sc_quake(x, y, w, h):
+    scene_frame(x, y, w, h, (208, 226, 236))
+    cv.rect(x, y+h*0.72, w, h*0.28, (150, 154, 158))
+    # runway crack
+    pts = [(x+w*0.05, y+h*0.86), (x+w*0.30, y+h*0.82), (x+w*0.48, y+h*0.88),
+           (x+w*0.70, y+h*0.83), (x+w*0.95, y+h*0.87)]
+    for i in range(len(pts)-1):
+        cv.line(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1], 2.0, (52, 52, 54))
+    # jet
+    jx, jy = x+w*0.52, y+h*0.30
+    cv.poly([(jx-26, jy), (jx+22, jy-4), (jx+30, jy+1), (jx+22, jy+5), (jx-18, jy+4)], (238, 240, 242))
+    cv.poly([(jx-20, jy-1), (jx-30, jy-11), (jx-22, jy-11), (jx-12, jy-2)], (52, 96, 160))
+    cv.poly([(jx+2, jy+3), (jx-6, jy+13), (jx+2, jy+13), (jx+10, jy+4)], (52, 96, 160))
+    for i in range(5):
+        cv.circle(jx-14+i*9, jy+1, 1.7, (90, 130, 170))
+    # glass shards
+    for sx, sy in [(0.10, 0.18), (0.86, 0.55), (0.16, 0.55)]:
+        cv.poly([(x+w*sx, y+h*sy), (x+w*sx+6, y+h*sy+2), (x+w*sx+2, y+h*sy+7)], (170, 205, 225))
 
 def sc_tirana(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (196, 208, 224), (228, 232, 234))
-    rect(x + w * 0.60, y + h * 0.52, 44, 17, (70, 110, 160))
-    rect(x + w * 0.60 + 32, y + h * 0.52 + 4, 12, 13, (60, 96, 140))
-    circle(x + w * 0.60 + 10, y + h * 0.52 + 18, 4, INK); circle(x + w * 0.60 + 34, y + h * 0.52 + 18, 4, INK)
-    rect(x + w * 0.60 + 4, y + h * 0.52 - 8, 10, 8, (90, 130, 180))
-    for t in range(13):
-        tt = t / 12
-        rect(x + w * (0.64 - 0.30 * tt), y + h * (0.44 - 0.10 * tt + 0.30 * tt * tt), 2.4, 2.4, (170, 205, 240))
-    for r_ in range(2):
-        for i in range(6):
-            circle(x + 10 + i * 13, y + h * (0.66 + 0.18 * r_), 3.4, (80, 70, 66))
-            rect(x + 8 + i * 13, y + h * (0.66 + 0.18 * r_) + 3, 5, 7, (110, 96, 88))
-    line(x + w * 0.10, y + h * 0.10, x + w * 0.10, y + h * 0.44, INK, 1.1)
-    poly([(x + w * 0.10, y + h * 0.10), (x + w * 0.10 + 17, y + h * 0.15), (x + w * 0.10, y + h * 0.21)], (215, 40, 40))
-    circle(x + w * 0.10 + 6, y + h * 0.155, 2.6, INK)
-    no_clip()
+    scene_frame(x, y, w, h, (222, 230, 234))
+    cv.rect(x, y+h*0.80, w, h*0.20, (170, 172, 168))
+    # water cannon truck
+    tx, ty = x+w*0.60, y+h*0.44
+    cv.rect(tx, ty, w*0.32, h*0.30, (70, 110, 150))
+    cv.rect(tx+w*0.05, ty-h*0.10, w*0.10, h*0.10, (70, 110, 150))
+    cv.circle(tx+w*0.07, ty+h*0.33, 4, INK)
+    cv.circle(tx+w*0.26, ty+h*0.33, 4, INK)
+    # water arc
+    for t in [i/12 for i in range(13)]:
+        wx = tx - 4 - t*w*0.34
+        wy = ty - h*0.08 + (t*t)*h*0.34 - t*h*0.10
+        cv.circle(wx, wy, 1.8, (120, 180, 225))
+    # crowd + flag
+    for i in range(9):
+        cv.circle(x + 8 + i*(w*0.42)/8, y+h*0.72 + (i % 3)*3, 3.2, INK)
+    cv.line(x+w*0.14, y+h*0.30, x+w*0.14, y+h*0.66, 1.6, INK)
+    cv.poly([(x+w*0.14, y+h*0.30), (x+w*0.14+w*0.11, y+h*0.36), (x+w*0.14, y+h*0.42)], RED)
 
 def sc_rig(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w * 1.0, h * 0.62, (172, 206, 228), (216, 234, 244))
-    rect(x, y + h * 0.62, w, h * 0.38, (52, 110, 150))
-    for i in range(5):
-        rect(x + 6 + i * 30, y + h * 0.70, 16, 2, (90, 150, 180))
-    px, py = x + w * 0.36, y + h * 0.30
-    rect(px - 26, py + 16, 58, 6, (90, 96, 104))
-    line(px - 18, py + 16, px - 8, py + 30, (70, 76, 84), 2); line(px + 24, py + 16, px + 14, py + 30, (70, 76, 84), 2)
-    poly([(px, py - 16), (px + 7, py + 16), (px - 7, py + 16)], (80, 86, 94))
-    line(px + 30, py + 18, px + 30, py + 2, (70, 76, 84), 1.6); line(px + 30, py + 2, px + 42, py + 2, (70, 76, 84), 1.6)
-    # scales of justice
-    sx, sy = x + w * 0.80, y + h * 0.20
-    line(sx, sy, sx, sy + 22, (60, 60, 66), 1.8); line(sx - 12, sy + 3, sx + 12, sy + 3, (60, 60, 66), 1.6)
-    poly([(sx - 17, sy + 12), (sx - 7, sy + 12), (sx - 12, sy + 6)], (60, 60, 66))
-    poly([(sx + 7, sy + 12), (sx + 17, sy + 12), (sx + 12, sy + 6)], (60, 60, 66))
-    rect(sx - 6, sy + 22, 12, 3, (60, 60, 66))
-    no_clip()
+    scene_frame(x, y, w, h, (198, 224, 232))
+    cv.rect(x, y+h*0.66, w, h*0.34, (84, 140, 178))
+    for i in range(6):
+        cv.line(x+4+i*w*0.18, y+h*0.78, x+16+i*w*0.18, y+h*0.78, 1.4, (150, 190, 215))
+    # platform + derrick
+    px, py = x+w*0.16, y+h*0.60
+    cv.rect(px, py, w*0.42, h*0.07, (70, 74, 80))
+    cv.line(px+w*0.08, py+h*0.07, px+w*0.08, y+h*0.86, 2.2, (70, 74, 80))
+    cv.line(px+w*0.36, py+h*0.07, px+w*0.36, y+h*0.86, 2.2, (70, 74, 80))
+    cv.poly([(px+w*0.13, py), (px+w*0.21, py-h*0.34), (px+w*0.29, py)], (70, 74, 80))
+    cv.line(px+w*0.155, py-h*0.10, px+w*0.265, py-h*0.10, 1.6, (70, 74, 80))
+    cv.line(px+w*0.175, py-h*0.20, px+w*0.245, py-h*0.20, 1.6, (70, 74, 80))
+    # scales
+    sx, sy = x+w*0.74, y+h*0.16
+    cv.line(sx, sy, sx, sy+h*0.34, 2.0, GOLD)
+    cv.line(sx-w*0.10, sy+h*0.03, sx+w*0.10, sy+h*0.03, 2.0, GOLD)
+    for sgn in (-1, 1):
+        ex = sx + sgn*w*0.10
+        cv.line(ex, sy+h*0.03, ex-w*0.045, sy+h*0.20, 1.3, GOLD)
+        cv.line(ex, sy+h*0.03, ex+w*0.045, sy+h*0.20, 1.3, GOLD)
+        cv.poly([(ex-w*0.05, sy+h*0.20), (ex+w*0.05, sy+h*0.20), (ex, sy+h*0.26)], GOLD)
+    cv.rect(sx-w*0.05, sy+h*0.35, w*0.10, h*0.045, GOLD)
 
 def sc_vial(x, y, w, h):
-    import math
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (206, 226, 200), (232, 240, 218))
-    africa = [(0.44, 0.06), (0.58, 0.04), (0.70, 0.12), (0.78, 0.26), (0.74, 0.42), (0.80, 0.55), (0.72, 0.66), (0.66, 0.86), (0.58, 0.95), (0.50, 0.80), (0.42, 0.62), (0.46, 0.44), (0.38, 0.28), (0.38, 0.14)]
-    poly([(x + w * a, y + h * b) for a, b in africa], (168, 188, 148))
-    vx, vy = x + w * 0.16, y + h * 0.16
-    rect(vx, vy, 20, 30, (238, 244, 246)); rect(vx, vy + 10, 20, 20, (120, 190, 210))
-    rect(vx + 2, vy - 6, 16, 6, (90, 96, 104)); rect(vx + 4, vy + 14, 12, 9, (245, 245, 245))
-    rect(vx + 8.5, vy + 16, 3, 5, RED); rect(vx + 7.5, vy + 17.5, 5, 2, RED)
-    line(x + w * 0.62, y + h * 0.70, x + w * 0.80, y + h * 0.52, (150, 156, 162), 2.4)
-    line(x + w * 0.80, y + h * 0.52, x + w * 0.86, y + h * 0.46, (90, 96, 102), 1.6)
-    rect(x + w * 0.58, y + h * 0.68, 10, 5, (200, 90, 80))
-    no_clip()
+    scene_frame(x, y, w, h, (216, 234, 214))
+    # vial
+    vx, vy = x+w*0.30, y+h*0.20
+    cv.rect(vx, vy, w*0.20, h*0.10, (110, 116, 120))
+    cv.rect(vx-w*0.03, vy+h*0.10, w*0.26, h*0.52, (238, 244, 246))
+    cv.rect(vx-w*0.03, vy+h*0.34, w*0.26, h*0.28, (120, 190, 150))
+    cv.rect(vx+w*0.015, vy+h*0.16, w*0.10, h*0.13, WHITE)
+    cv.rect(vx+w*0.058, vy+h*0.185, w*0.018, h*0.075, RED)
+    cv.rect(vx+w*0.032, vy+h*0.207, w*0.068, h*0.018, RED)
+    # syringe
+    cv.line(x+w*0.62, y+h*0.62, x+w*0.80, y+h*0.30, 3.2, (200, 208, 212))
+    cv.line(x+w*0.80, y+h*0.30, x+w*0.86, y+h*0.22, 1.4, INK)
+    cv.rect(x+w*0.585, y+h*0.60, w*0.07, h*0.05, (110, 116, 120))
 
 def sc_heli(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (178, 214, 196), (224, 236, 210))
-    poly([(x, y + h), (x, y + h * 0.52), (x + w * 0.34, y + h * 0.30), (x + w * 0.55, y + h * 0.58), (x + w * 0.72, y + h * 0.44), (x + w, y + h * 0.66), (x + w, y + h)], (96, 138, 88))
-    poly([(x, y + h), (x + w * 0.30, y + h * 0.62), (x + w * 0.60, y + h), ], (80, 122, 74))
-    hx, hy = x + w * 0.52, y + h * 0.30
-    circle(hx, hy, 9, (84, 96, 104)); rect(hx - 9, hy - 4, 18, 9, (84, 96, 104))
-    circle(hx + 3, hy, 4.4, (170, 205, 225))
-    line(hx + 8, hy - 2, hx + 26, hy - 6, (84, 96, 104), 2.4); rect(hx + 25, hy - 10, 2.4, 9, (84, 96, 104))
-    line(hx - 15, hy - 11, hx + 15, hy - 11, INK, 1.6)
-    line(hx - 5, hy + 8, hx - 8, hy + 13, (84, 96, 104), 1.6); line(hx + 6, hy + 8, hx + 9, hy + 13, (84, 96, 104), 1.6)
-    line(hx - 10, hy + 13, hx + 11, hy + 13, (84, 96, 104), 1.6)
-    circle(hx + 1, hy + 20, 2.4, RED)
-    no_clip()
+    vgrad(x, y, w, h, (216, 233, 241), (196, 218, 226))
+    # green ridges
+    cv.poly([(x, y+h*0.55), (x+w*0.3, y+h*0.34), (x+w*0.55, y+h*0.58),
+             (x+w*0.8, y+h*0.38), (x+w, y+h*0.55), (x+w, y+h), (x, y+h)], (110, 160, 96))
+    cv.poly([(x, y+h*0.72), (x+w*0.4, y+h*0.55), (x+w*0.7, y+h*0.74),
+             (x+w, y+h*0.62), (x+w, y+h), (x, y+h)], (84, 138, 78))
+    # helicopter
+    hx, hy = x+w*0.48, y+h*0.30
+    cv.circle(hx, hy, h*0.13, (196, 90, 50))
+    cv.poly([(hx-4, hy-h*0.02), (hx+w*0.30, hy-h*0.10), (hx+w*0.32, hy-h*0.02), (hx, hy+h*0.05)], (196, 90, 50))
+    cv.poly([(hx+w*0.30, hy-h*0.10), (hx+w*0.35, hy-h*0.20), (hx+w*0.33, hy-h*0.06)], (150, 66, 38))
+    cv.circle(hx-w*0.02, hy, h*0.075, (170, 210, 228))
+    cv.line(hx-w*0.16, hy-h*0.155, hx+w*0.16, hy-h*0.155, 2.4, INK)
+    cv.line(hx, hy-h*0.13, hx, hy-h*0.155, 2.4, INK)
+    cv.line(hx-w*0.08, hy+h*0.15, hx+w*0.10, hy+h*0.15, 2.0, INK)
 
 def sc_flood(x, y, w, h):
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (186, 200, 210), (214, 220, 218))
-    rect(x, y + h * 0.46, w, h * 0.54, (146, 116, 84))
-    for i in range(4):
-        rect(x + 8 + i * 36, y + h * 0.56, 20, 2, (170, 142, 108))
-    for hx, c in [(0.10, (206, 190, 160)), (0.42, (196, 176, 148)), (0.72, (210, 196, 168))]:
-        rect(x + w * hx, y + h * 0.26, 30, 15, c)
-        poly([(x + w * hx - 3, y + h * 0.26), (x + w * hx + 15, y + h * 0.26 - 9), (x + w * hx + 33, y + h * 0.26)], (150, 70, 55))
-    bx, by = x + w * 0.55, y + h * 0.62
-    poly([(bx, by), (bx + 30, by), (bx + 24, by + 7), (bx + 6, by + 7)], (120, 88, 58))
-    rect(bx + 13, by - 8, 3, 8, (90, 70, 50)); circle(bx + 15, by - 10, 2.6, (70, 60, 55))
-    no_clip()
+    scene_frame(x, y, w, h, (214, 226, 230))
+    cv.rect(x, y+h*0.52, w, h*0.48, (146, 116, 84))
+    for i in range(5):
+        cv.line(x+6+i*w*0.2, y+h*0.66, x+22+i*w*0.2, y+h*0.66, 1.5, (178, 152, 116))
+    # houses half-submerged
+    for hx, hw, c in [(0.06, 0.24, (240, 234, 214)), (0.62, 0.26, (238, 226, 200))]:
+        cv.rect(x+w*hx, y+h*0.30, w*hw, h*0.30, c)
+        cv.poly([(x+w*hx-3, y+h*0.30), (x+w*(hx+hw/2), y+h*0.13), (x+w*(hx+hw)+3, y+h*0.30)], (150, 84, 56))
+    # boat
+    bx, by = x+w*0.40, y+h*0.60
+    cv.poly([(bx, by), (bx+w*0.20, by), (bx+w*0.16, by+h*0.10), (bx+w*0.04, by+h*0.10)], (120, 74, 44))
+    cv.circle(bx+w*0.10, by-h*0.05, 3.2, INK)
 
 def sc_skater(x, y, w, h):
-    import math
-    set_clip(x, y, w, h)
-    grad(x, y, w, h, (40, 52, 92), (90, 110, 160))
-    rect(x, y + h * 0.74, w, h * 0.26, (208, 226, 240))
-    for i in range(4):
-        circle(x + w * (0.14 + 0.24 * i), y + h * 0.12, 3, (255, 244, 190))
-        poly([(x + w * (0.14 + 0.24 * i) - 6, y + h * 0.74), (x + w * (0.14 + 0.24 * i), y + h * 0.12), (x + w * (0.14 + 0.24 * i) + 6, y + h * 0.74)], (120, 140, 180))
-    cx, cy = x + w * 0.50, y + h * 0.44
-    circle(cx, cy - 13, 3.6, (240, 214, 180))
-    line(cx, cy - 9, cx - 3, cy + 3, (200, 50, 60), 2.6)
-    line(cx - 3, cy + 3, cx - 13, cy + 12, (60, 60, 90), 2.2)
-    line(cx - 3, cy + 3, cx + 9, cy + 10, (60, 60, 90), 2.2)
-    line(cx - 13, cy + 12, cx - 16, cy + 15, (230, 236, 242), 1.4)
-    line(cx + 9, cy + 10, cx + 14, cy + 9, (230, 236, 242), 1.4)
-    line(cx, cy - 8, cx - 11, cy - 2, (200, 50, 60), 2.2)
-    line(cx, cy - 8, cx + 10, cy - 13, (200, 50, 60), 2.2)
-    no_clip()
+    scene_frame(x, y, w, h, (38, 48, 74))
+    for i in range(5):
+        cv.circle(x + w*(0.12 + i*0.19), y+h*0.12, 2.6, (250, 226, 150))
+    cv.rect(x, y+h*0.72, w, h*0.28, (196, 222, 234))
+    cv.line(x+4, y+h*0.80, x+w-4, y+h*0.78, 1.3, (160, 196, 214))
+    # skater mid-jump (bold simple figure)
+    cx, cy = x+w*0.50, y+h*0.44
+    cv.circle(cx, cy-h*0.16, 3.6, (240, 214, 180))
+    cv.line(cx, cy-h*0.12, cx-w*0.03, cy+h*0.04, 3.4, (196, 60, 50))
+    cv.line(cx-w*0.01, cy-h*0.08, cx-w*0.17, cy-h*0.17, 3.0, (196, 60, 50))
+    cv.line(cx-w*0.01, cy-h*0.08, cx+w*0.16, cy-h*0.02, 3.0, (196, 60, 50))
+    cv.line(cx-w*0.03, cy+h*0.04, cx-w*0.15, cy+h*0.16, 3.0, INK)
+    cv.line(cx-w*0.03, cy+h*0.04, cx+w*0.14, cy+h*0.13, 3.0, INK)
+    cv.line(cx-w*0.15, cy+h*0.16, cx-w*0.20, cy+h*0.15, 2.2, (220, 226, 230))
+    cv.line(cx+w*0.14, cy+h*0.13, cx+w*0.19, cy+h*0.14, 2.2, (220, 226, 230))
 
-SCENES = {3: sc_balloon, 4: sc_drones, 5: sc_clinic, 6: sc_myanmar, 7: sc_missiles,
-          8: sc_lax, 9: sc_tirana, 10: sc_rig, 11: sc_vial, 12: sc_heli, 13: sc_flood, 14: sc_skater}
+SCENES = [sc_balloon, sc_drones, sc_clinic, sc_myanmar, sc_missiles, sc_quake,
+          sc_tirana, sc_rig, sc_vial, sc_heli, sc_flood, sc_skater]
 
-CARDS = [
-    (3, "CONFIRMED", "MACY'S PARADE LATE", "POSTPONED BY STORMS; 100 BALLOONS, 1,000 CLOWNS.", "THE HEAR · EURONEWS"),
-    (4, "CONFIRMED", "162 DRONES OVERNIGHT", "141 DOWNED OR JAMMED; 9+ KILLED IN THREE CITIES.", "KYIV INDEPENDENT"),
-    (5, "REPORTED", "MSF MOURNS CLINIC GUARDS", "TWO WATCHMEN DEAD AT GAZA CLINIC; WHO CONDEMNS.", "MSF · BBC NEWS"),
-    (6, "REPORTED", "AIRSTRIKES KILL DOZENS", "SOME 20 DEAD AT A WEDDING VENUE; A MARKET ALSO HIT.", "THE GUARDIAN"),
-    (7, "CLAIM", "MISSILES OVER RIYADH", "RIYADH SAYS MISSILES DOWNED; HOUTHIS CLAIM AIRPORT HITS.", "STRAITS TIMES"),
-    (8, "CONFIRMED", "QUAKE SHAKES LOS ANGELES", "MAGNITUDE 5.0; GLASS AT LAX BROKEN; JET ABORTS.", "THE GUARDIAN"),
-    (9, "CONFIRMED", "PROTESTS ROCK TIRANA", "CROWD WANTS PM RAMA OUT; WATER CANNON; 30 HURT.", "CBC NEWS"),
-    (10, "CONFIRMED", "OIL PROJECT BACKED", "ITLOS VOTES 18-3 AGAINST FREEZING FALKLANDS SEA LION OIL.", "ITLOS · BBC"),
-    (11, "CONFIRMED", "FIRST MRNA EBOLA TRIAL", "UGANDA TESTS MRNA EBOLA SHOT; NONE APPROVED YET.", "AFRICANEWS"),
-    (12, "CONFIRMED", "HELICOPTER CRASH IN PERU", "RESCUE COPTER DOWN IN VRAEM; 8 DEAD, PILOT SURVIVES.", "BBC NEWS"),
-    (13, "CONFIRMED", "FLOODS HIT PERU, ECUADOR", "RIVERS OVERFLOW; 47,000 AFFECTED IN ECUADOR.", "THE GUARDIAN"),
-    (14, "CONFIRMED", "MALININ'S RECORD SKATE", "WORLD RECORD 114.81 SHORT PROGRAM; WINS NHK TROPHY.", "JAPAN TIMES"),
-]
-
-BRIEFS = [
-    ("CLAIM", "RUSSIA CLAIMS 1,246 UKRAINIAN DRONES DOWNED — RUSSIAN DEFENCE MIN."),
-    ("CONFIRMED", "KYIV INFRASTRUCTURE HIT; POWER, WATER CUT WARNINGS — THE HEAR"),
-    ("CONFIRMED", "UKRAINE MARKS HOLODOMOR REMEMBRANCE IN KYIV — THE HEAR"),
-    ("CONFIRMED", "BLACK FRIDAY ONLINE SALES HIT RECORD $13.1BN — REUTERS"),
-    ("REPORTED", "PENTAGON DENIES REPORTED HACK OF AIR FORCE CLOUD — REUTERS"),
-    ("CONFIRMED", "OPENAI COUNTERSUES APPLE OVER TRADE SECRETS — BBC NEWS"),
-    ("PENDING", "SPAIN IN REFLECTION DAY BEFORE SUNDAY'S ELECTION — EL PAIS"),
-    ("CONFIRMED", "GERMANY'S BSW REFUSES DISTANCE FROM AFD — THE HEAR"),
-    ("CONFIRMED", "S&P KEEPS FRANCE AT A+ BUT OUTLOOK NEGATIVE — FRANCE 24"),
-    ("CONFIRMED", "44,500 MARCH IN FRANCE AGAINST VIOLENCE TO WOMEN — THE HEAR"),
-    ("CONFIRMED", "UK WELFARE DEPARTMENT CONFIRMS CYBERATTACK — THE GUARDIAN"),
-    ("CONFIRMED", "KENYA CULT LEADER CONVICTED OVER 123 MORE DEATHS — BBC NEWS"),
-    ("CONFIRMED", "GUINEA-BISSAU JUNTA DELAYS ELECTIONS TO 2028 — AFRICANEWS"),
-    ("CONFIRMED", "EIGHT BODIES FOUND ON MIGRANT BOAT OFF CANARIES — HORIZON"),
-    ("CONFIRMED", "LABOR LOSES VICTORIA AFTER 12 YEARS — THE GUARDIAN"),
-    ("CONFIRMED", "STORMS FLOOD AUSTRALIA'S EAST COAST — THE GUARDIAN"),
-    ("CONFIRMED", "JAPAN BIRTHS RISE FIRST TIME IN 11 YEARS — JAPAN TIMES"),
-    ("CLAIM", "IRAN VOWS TO BREAK BLOCKADE; US REJECTS CLAIMS — THE HEAR"),
-    ("CONFIRMED", "ERDOGAN HOSTS GREEK PRESIDENT, FIRST SINCE 2017 — THE HEAR"),
-    ("CONFIRMED", "VENEZUELA TO REPEAL LAW BARRING OPPOSITION — AL JAZEERA"),
-    ("FORECAST", "UN WARNS HUNGER TO DEEPEN IN 16 COUNTRIES — CBC NEWS"),
-    ("CONFIRMED", "BRENTFORD THRASH MANCHESTER UNITED 4-0 — REUTERS"),
-    ("CONFIRMED", "PALMEIRAS WIN FOURTH LIBERTADORES TITLE — FIFA"),
-    ("CONFIRMED", "RUSSELL TAKES POLE FOR QATAR GRAND PRIX — BBC SPORT"),
-    ("CONFIRMED", "ALAVES STUN REAL MADRID 2-1; BELLINGHAM OFF — GUARDIAN"),
-    ("CONFIRMED", "US WOMEN WIN 8-0, REACH 2027 WORLD CUP — CBC SPORTS"),
-]
-
-LAND = [
-    [(-168, 66), (-140, 70), (-125, 72), (-110, 73), (-95, 80), (-85, 70), (-80, 73), (-76, 68), (-65, 62), (-55, 52), (-60, 46), (-70, 42), (-74, 40), (-76, 35), (-81, 31), (-80, 26), (-84, 22), (-90, 20), (-97, 16), (-105, 20), (-110, 23), (-114, 28), (-120, 34), (-124, 40), (-124, 46), (-130, 55), (-150, 60), (-165, 60)],
-    [(-79, 9), (-72, 12), (-64, 10), (-55, 6), (-50, 0), (-44, -3), (-35, -8), (-40, -20), (-48, -28), (-52, -33), (-58, -39), (-62, -41), (-65, -45), (-67, -50), (-68, -54), (-71, -54), (-73, -46), (-73, -37), (-71, -30), (-70, -20), (-75, -15), (-79, -8), (-81, -4), (-80, 1), (-77, 4)],
-    [(-6, 35), (0, 36), (10, 37), (11, 34), (20, 32), (30, 31), (35, 28), (38, 22), (40, 15), (43, 12), (48, 11), (51, 12), (44, 5), (40, -5), (40, -15), (36, -22), (33, -26), (28, -33), (20, -35), (17, -32), (15, -27), (13, -18), (12, -10), (13, -2), (9, 4), (-3, 5), (-8, 5), (-13, 8), (-17, 12), (-17, 15), (-16, 20), (-15, 25), (-13, 28), (-10, 31)],
-    [(-10, 36), (-9, 43), (-2, 44), (-1, 46), (-5, 48), (0, 49), (2, 51), (5, 53), (8, 55), (8, 57), (12, 59), (18, 56), (21, 55), (24, 58), (26, 65), (32, 70), (42, 67), (46, 64), (40, 55), (33, 52), (28, 46), (23, 40), (19, 40), (15, 38), (12, 44), (3, 43), (0, 40), (-2, 37)],
-    [(-5, 50), (-3, 53), (-5, 55), (-3, 58), (-6, 58), (-8, 55), (-6, 52)],
-    [(39, 32), (42, 31), (44, 29), (48, 30), (50, 29), (52, 26), (56, 26), (59, 24), (58, 20), (55, 17), (52, 15), (45, 12), (43, 12), (41, 15), (39, 21), (36, 28), (34, 31)],
-    [(28, 46), (33, 52), (40, 55), (46, 64), (60, 69), (75, 72), (90, 75), (105, 77), (120, 73), (135, 72), (150, 70), (162, 69), (178, 65), (170, 60), (160, 58), (155, 52), (150, 45), (142, 42), (140, 38), (135, 35), (129, 33), (122, 31), (120, 25), (115, 23), (108, 18), (108, 12), (105, 8), (103, 5), (100, 8), (98, 15), (95, 17), (92, 15), (90, 22), (86, 20), (80, 13), (77, 8), (76, 10), (72, 20), (66, 25), (61, 25), (57, 26), (52, 26), (50, 29), (48, 30), (44, 29), (40, 36), (36, 36), (31, 41), (27, 42)],
-    [(95, 5), (100, 0), (106, -5), (112, -7), (118, -8), (124, -9), (130, -10), (131, -8), (120, -6), (108, -3), (99, 1), (95, 3)],
-    [(109, 1), (113, 4), (117, 6), (119, 2), (116, -2), (112, -3), (110, -1)],
-    [(130, 31), (133, 34), (137, 35), (140, 36), (141, 40), (142, 44), (140, 45), (138, 38), (135, 34), (131, 32)],
-    [(113, -22), (114, -28), (115, -34), (118, -35), (124, -33), (129, -32), (132, -32), (135, -35), (138, -36), (140, -38), (145, -38), (150, -37), (153, -31), (153, -27), (150, -22), (146, -19), (142, -15), (142, -11), (137, -12), (136, -15), (133, -12), (130, -13), (126, -14), (122, -17), (118, -20)],
-    [(167, -45), (170, -43), (173, -41), (176, -38), (174, -37), (171, -41), (168, -46)],
-]
-PINS = [(1, 69.5, 34.8), (2, 121.0, 25.1), (3, -74.0, 40.7), (4, 30.5, 50.4), (5, 34.3, 31.4),
-        (6, 95.9, 21.9), (7, 46.7, 24.6), (8, -118.2, 34.1), (9, 19.8, 41.3), (10, -58.5, -51.7),
-        (11, 32.3, 1.4), (12, -73.9, -12.9), (13, -80.6, -5.2), (14, 139.7, 35.7)]
+# ---------------------------------------------------------------- map
+NAM = [(-168,65),(-135,69),(-115,70),(-95,68),(-82,66),(-78,62),(-65,60),(-56,50),
+       (-64,44),(-70,41),(-75,35),(-80,31),(-81,25),(-84,28),(-89,29),(-94,29),
+       (-97,26),(-97,20),(-94,18),(-90,21),(-87,21),(-86,13),(-83,9),(-79,9),
+       (-82,8),(-88,13),(-95,16),(-102,18),(-105,22),(-110,24),(-114,29),
+       (-117,33),(-122,37),(-124,44),(-124,48),(-130,55),(-145,60),(-158,58)]
+GRL = [(-45,60),(-30,68),(-22,70),(-25,76),(-40,80),(-55,76),(-53,68)]
+SAM = [(-79,9),(-75,11),(-70,12),(-62,10),(-55,6),(-50,0),(-44,-3),(-38,-5),
+       (-40,-10),(-39,-13),(-40,-20),(-45,-23),(-50,-28),(-55,-33),(-58,-38),
+       (-62,-41),(-65,-45),(-67,-50),(-68,-54),(-71,-54),(-73,-50),(-73,-44),
+       (-73,-37),(-71,-30),(-70,-20),(-75,-15),(-79,-8),(-80,-4),(-80,1),(-77,4)]
+AFR = [(-6,35),(0,36),(10,37),(20,32),(30,31),(35,28),(38,22),(40,15),(43,12),
+       (48,11),(51,12),(46,5),(42,-2),(40,-8),(40,-15),(38,-20),(35,-24),
+       (32,-29),(28,-33),(20,-35),(17,-32),(15,-27),(13,-18),(12,-10),(9,-2),
+       (9,4),(4,6),(-2,5),(-8,4),(-13,8),(-16,12),(-17,15),(-16,20),(-15,25),
+       (-13,28),(-9,31)]
+MAD = [(44,-16),(49,-14),(50,-18),(47,-24),(45,-25),(44,-20)]
+EUR = [(-9,37),(-9,43),(-2,44),(-1,47),(-5,48),(0,50),(3,52),(6,53),(8,55),
+       (8,58),(10,59),(13,55),(18,56),(20,54),(24,58),(21,60),(24,63),(21,65),
+       (25,70),(32,70),(45,68),(60,69),(75,70),(90,72),(105,77),(120,73),
+       (135,71),(150,70),(162,69),(178,66),(178,64),(170,60),(162,58),(157,51),
+       (150,45),(142,42),(141,38),(138,34),(134,34),(130,32),(127,35),(122,32),
+       (121,28),(118,25),(114,22),(109,19),(108,14),(107,9),(104,2),(101,6),
+       (99,9),(97,15),(94,17),(91,22),(89,22),(87,20),(84,18),(81,15),(80,13),
+       (78,9),(76,10),(73,16),(70,21),(67,24),(62,25),(58,25),(54,26),(51,28),
+       (49,30),(50,26),(55,24),(58,22),(55,19),(53,16),(48,14),(44,12),(42,13),
+       (39,16),(38,21),(36,28),(34,28),(36,32),(33,36),(30,36),(27,36),(23,36),
+       (22,38),(20,39),(19,41),(17,41),(15,40),(16,38),(18,39),(19,42),(16,44),
+       (13,45),(12,43),(10,44),(7,44),(5,43),(3,42),(0,39)]
+UK  = [(-5,50),(-1,51),(-1,53),(-3,55),(-5,58),(-7,57),(-6,54),(-5,52)]
+JPN = [(130,31),(132,33),(135,34),(138,35),(140,37),(141,40),(142,43),(141,45),
+       (139,39),(137,35),(134,34),(131,32)]
+IDN = [(95,5),(99,2),(103,-2),(106,-6),(110,-7),(114,-8),(118,-9),(122,-10),
+       (126,-9),(130,-4),(134,-3),(138,-3),(141,-5),(141,-8),(137,-7),(132,-4),
+       (128,-2),(124,-6),(119,-6),(115,-4),(110,-3),(105,-3),(100,1),(96,4)]
+BOR = [(109,1),(111,3),(114,4),(117,6),(119,3),(118,0),(116,-3),(112,-3),(110,-1)]
+PHL = [(120,18),(121,16),(122,14),(121,12),(120,13),(119,15)]
+AUS = [(113,-22),(114,-28),(115,-33),(118,-35),(124,-33),(129,-32),(132,-32),
+       (135,-35),(137,-35),(139,-37),(142,-38),(145,-38),(147,-38),(150,-37),
+       (153,-32),(153,-27),(151,-24),(149,-20),(146,-19),(143,-15),(142,-11),
+       (142,-15),(141,-18),(139,-18),(136,-15),(135,-12),(132,-11),(130,-12),
+       (126,-14),(122,-17),(118,-20)]
+NZL = [(167,-45),(171,-42),(173,-39),(175,-37),(174,-39),(172,-41),(169,-46)]
+LANDS = [NAM, GRL, SAM, AFR, MAD, EUR, UK, JPN, IDN, BOR, PHL, AUS, NZL]
+PINS = [(1, 71, 34.5), (2, 121, 25), (3, -74, 40.7), (4, 30.5, 50.4),
+        (5, 34.3, 31.4), (6, 96, 21), (7, 46.7, 24.6), (8, -118, 34),
+        (9, 19.8, 41.3), (10, -58, -51.7), (11, 32.5, 1.5), (12, -74, -12.5),
+        (13, -80.6, -5.2), (14, 139.7, 35.7)]
 
 def draw_map(x, y, w, h):
-    rect(x, y, w, h, (219, 230, 226))
-    def mx(lon): return x + (lon + 180) / 360 * w
-    def my(lat): return y + (85 - lat) / 147 * h
-    for land in LAND:
-        poly([(mx(a), my(b)) for a, b in land], (203, 213, 175))
+    vgrad(x, y, w, h, (238, 245, 246), (224, 235, 237))
+    def mx(lon): return x + (lon + 170) / 360.0 * w
+    def my(lat): return y + (82 - lat) / 142.0 * h
+    for land in LANDS:
+        cv.poly([(mx(lon), my(lat)) for lon, lat in land], LAND)
     for n, lon, lat in PINS:
         px, py = mx(lon), my(lat)
-        circle(px, py, 7.6, RED)
+        cv.circle(px, py, 7.6, RED)
         s = str(n)
-        text(px - tw(s, 1.15) / 2, py - 4.0, s, 1.15, (255, 255, 255), True)
+        text(px, py - 4.4, s, 9.5 if n < 10 else 8.2, WHITE, bold=True, align='c')
 
-# ---------------- page ----------------
-def page():
-    # masthead
-    rect(16, 10, 992, 3, RED)
-    text(512, 18, "THE WORLD IN ONE DAY", 5.6, INK, True, "c")
-    text(16, 63, "SATURDAY 28 NOVEMBER 2026", 2.1, INK, True)
-    text(1008, 63, "40 STORIES · 8 REGIONS", 2.1, RED, True, "r")
-    rect(16, 79, 992, 1.6, INK)
-    # region chips
-    chips = ["EUROPE 14", "ASIA 5", "N AMERICA 6", "S AMERICA 5", "MID EAST 4", "AFRICA 3", "OCEANIA 2", "WORLD 1"]
-    cx = 16
-    for ctext in chips:
-        wch = tw(ctext, 1.6) + 14
-        rect(cx, 86, wch, 15, TAN)
-        text(cx + 7, 89.5, ctext, 1.6, INK, True)
-        cx += wch + 7
-    # timeline
-    text(16, 108, "THE DAY IN UTC", 1.5, RED, True)
-    ax0, ax1, ay = 180, 1000, 128
-    line(ax0, ay, ax1, ay, INK, 1.4)
-    for hr in range(25):
-        hx = ax0 + hr / 24 * (ax1 - ax0)
-        rect(hx - 0.6, ay - 2.5, 1.2, 5, MUT)
-    for t, tm, name, tmode, nmode, ny in [
-            (0, "00:00", "TAIWAN POLLS OPEN", "c", "c", 132),
-            (5.5, "05:30", "KUNAR BLAST", "c", "c", 132),
-            (8, "08:00", "TAIWAN POLLS CLOSE", "r", "r", 141.5),
-            (9, "~09:00", "FIRST WINNERS DECLARED", "l", "l", 132)]:
-        ex = ax0 + t / 24 * (ax1 - ax0)
-        circle(ex, ay, 4, RED)
-        tx = ex if tmode == "c" else (ex - 2 if tmode == "r" else ex + 2)
-        text(tx, 112, tm, 1.5, RED, True, tmode)
-        nx = ex if nmode == "c" else (ex - 2 if nmode == "r" else ex + 2)
-        text(nx, ny, name, 1.25, INK, False, nmode)
-    text(ax1, 112, "24:00", 1.5, MUT, True, "r")
-    rect(16, 152, 992, 1, LINE)
-    # ---- top band ----
+# ---------------------------------------------------------------- content
+CARDS = [
+    ("MACY'S PARADE LATE", 'CONFIRMED', 'THE HEAR · EURONEWS',
+     "Postponed by storms, the 100th parade marched on Saturday: 100 balloons, 1,000 clowns."),
+    ("162 DRONES OVERNIGHT", 'CONFIRMED', 'KYIV INDEPENDENT',
+     "Ukraine said 141 of 162 drones were downed or jammed; at least 9 killed in three cities."),
+    ("MSF MOURNS CLINIC GUARDS", 'REPORTED', 'MSF · BBC NEWS',
+     "Two watchmen killed at its Gaza City clinic, struck Friday night; WHO condemns it."),
+    ("AIRSTRIKES KILL DOZENS", 'REPORTED', 'THE GUARDIAN',
+     "Witnesses said some 20 died at a wedding venue; a market was also hit."),
+    ("MISSILES OVER RIYADH", 'CLAIM', 'STRAITS TIMES',
+     "Riyadh says missiles were intercepted; Houthis claim airport hits. Both sides' claims."),
+    ("QUAKE SHAKES LOS ANGELES", 'CONFIRMED', 'THE GUARDIAN',
+     "Magnitude 5.0 off the coast: glass shattered at LAX and a jet aborted its landing."),
+    ("PROTESTS ROCK TIRANA", 'CONFIRMED', 'CBC NEWS',
+     "Thousands demand PM Rama quit on Independence Day; water cannon used, 30 hurt."),
+    ("OIL PROJECT BACKED", 'CONFIRMED', 'ITLOS · BBC',
+     "Sea tribunal votes 18-3 against freezing the Falklands Sea Lion oil project."),
+    ("FIRST MRNA EBOLA TRIAL", 'CONFIRMED', 'AFRICANEWS',
+     "Uganda begins Africa's first mRNA Ebola vaccine trial; no vaccine approved yet."),
+    ("HELICOPTER CRASH IN PERU", 'CONFIRMED', 'BBC NEWS',
+     "Rescue helicopter down in the VRAEM valley: 8 soldiers dead, the pilot survived."),
+    ("FLOODS HIT PERU, ECUADOR", 'CONFIRMED', 'THE GUARDIAN',
+     "Rivers overflow: 47,000 people affected in Ecuador, 2,000 families in Piura."),
+    ("MALININ'S RECORD SKATE", 'CONFIRMED', 'JAPAN TIMES',
+     "World-record 114.81 short program in Tokyo; Malinin wins the NHK Trophy."),
+]
+BRIEFS = [
+    ("RUSSIA CLAIMS 1,246 DRONES DOWNED", 'CLAIM', 'RUSSIA DEF MIN'),
+    ("KYIV INFRASTRUCTURE HIT; CUT WARNINGS", 'CONFIRMED', 'THE HEAR'),
+    ("UKRAINE MARKS HOLODOMOR REMEMBRANCE", 'CONFIRMED', 'THE HEAR'),
+    ("BLACK FRIDAY ONLINE SALES HIT $13.1BN", 'CONFIRMED', 'REUTERS'),
+    ("PENTAGON DENIES AIR FORCE HACK REPORT", 'REPORTED', 'REUTERS'),
+    ("OPENAI COUNTERSUES APPLE OVER SECRETS", 'CONFIRMED', 'BBC NEWS'),
+    ("SPAIN IN REFLECTION DAY BEFORE VOTE", 'PENDING', 'EL PAIS'),
+    ("44,500 MARCH IN FRANCE AGAINST VIOLENCE", 'CONFIRMED', 'THE HEAR'),
+    ("UK WELFARE DEPARTMENT CONFIRMS CYBERATTACK", 'CONFIRMED', 'THE GUARDIAN'),
+    ("KENYA CULT LEADER CONVICTED OVER 123 DEATHS", 'CONFIRMED', 'BBC NEWS'),
+    ("GUINEA-BISSAU JUNTA DELAYS ELECTIONS TO 2028", 'CONFIRMED', 'AFRICANEWS'),
+    ("EIGHT BODIES FOUND ON BOAT OFF CANARIES", 'CONFIRMED', 'HORIZON'),
+    ("LABOR LOSES VICTORIA AFTER 12 YEARS", 'CONFIRMED', 'THE GUARDIAN'),
+    ("STORMS FLOOD AUSTRALIA'S EAST COAST", 'CONFIRMED', 'THE GUARDIAN'),
+    ("JAPAN BIRTHS RISE FIRST TIME IN 11 YEARS", 'CONFIRMED', 'JAPAN TIMES'),
+    ("IRAN VOWS TO BREAK BLOCKADE", 'CLAIM', 'THE HEAR'),
+    ("ERDOGAN HOSTS GREEK PRESIDENT SINCE 2017", 'CONFIRMED', 'THE HEAR'),
+    ("VENEZUELA TO REPEAL LAW BARRING OPPOSITION", 'CONFIRMED', 'AL JAZEERA'),
+    ("UN WARNS HUNGER TO DEEPEN IN 16 COUNTRIES", 'FORECAST', 'CBC NEWS'),
+    ("BRENTFORD THRASH MANCHESTER UNITED 4-0", 'CONFIRMED', 'REUTERS'),
+    ("PALMEIRAS WIN FOURTH LIBERTADORES TITLE", 'CONFIRMED', 'FIFA'),
+    ("RUSSELL TAKES POLE FOR QATAR GRAND PRIX", 'CONFIRMED', 'BBC SPORT'),
+    ("ALAVES STUN REAL MADRID 2-1; BELLINGHAM OFF", 'CONFIRMED', 'GUARDIAN SPORT'),
+    ("US WOMEN WIN 8-0, REACH 2027 WORLD CUP", 'CONFIRMED', 'CBC SPORTS'),
+    ("NETANYAHU OFFERS EISENKOT FIRST TURN", 'CONFIRMED', 'REUTERS'),
+]
+NUMBERS = [("10", "KILLED AT KUNAR SCHOOL"),
+           ("$13.1BN", "BLACK FRIDAY ONLINE SALES"),
+           ("1,246", "DRONES MOSCOW CLAIMS DOWNED"),
+           ("18-3", "TRIBUNAL REFUSES OIL FREEZE"),
+           ("114.81", "MALININ WORLD RECORD")]
+
+MX = 22            # page margin
+PW = W - 2*MX      # page width
+
+def build():
+    vgrad(0, 0, W, H, (252, 248, 238), (245, 239, 223))
+    # ---------------- masthead
+    text(W/2, 6, "THE WORLD IN ONE DAY", 52, INK, bold=True, align='c', spacing=1)
+    cv.rect(MX, 64, PW, 2.6, RED)
+    text(MX, 70, "SATURDAY 28 NOVEMBER 2026", 13.5, RED, bold=True)
+    text(W-MX, 72, "40 STORIES · 8 REGIONS · ONE PAGE", 10.5, GREY, align='r')
+    # region chips line (runs, centred)
+    runs = [("EUROPE ", False, INK), ("12", True, RED), ("  ·  ASIA ", False, INK),
+            ("6", True, RED), ("  ·  NORTH AMERICA ", False, INK), ("6", True, RED),
+            ("  ·  SOUTH AMERICA ", False, INK), ("5", True, RED),
+            ("  ·  MIDDLE EAST ", False, INK), ("5", True, RED),
+            ("  ·  AFRICA ", False, INK), ("3", True, RED),
+            ("  ·  OCEANIA ", False, INK), ("2", True, RED),
+            ("  ·  WORLD ", False, INK), ("1", True, RED)]
+    total = sum(measure(t, 10.5, b) for t, b, c in runs)
+    cx = (W - total) / 2
+    for t, b, c in runs:
+        cx += text(cx, 90, t, 10.5, c, bold=b)
+    # ---------------- timeline
+    text(MX, 110, "THE DAY IN UTC", 10, INK, bold=True)
+    tl_x0, tl_x1, tl_y = 150, W-MX, 128
+    cv.line(tl_x0, tl_y, tl_x1, tl_y, 1.6, LGREY)
+    # (time, frac, label, time_x_override, label_x_override)
+    events = [("00:00", 0.0, "TAIWAN POLLS OPEN", None, None),
+              ("05:30", 5.5/24, "KUNAR BLAST", None, None),
+              ("08:00", 8.0/24, "TAIWAN POLLS CLOSE", None, None),
+              ("~09:00", 9.0/24, "FIRST WINNERS DECLARED", 458, 502)]
+    for tm, frac, label, txo, lxo in events:
+        ex = tl_x0 + frac * (tl_x1 - tl_x0)
+        cv.circle(ex, tl_y, 3.4, RED)
+        if txo:
+            text(txo, 106, tm, 9.5, DRED, bold=True)
+        else:
+            text(ex, 106, tm, 9.5, DRED, bold=True, align='c')
+        if lxo:
+            text(lxo, 136, label, 8.5, GREY)
+        else:
+            text(ex, 136, label, 8.5, GREY, align='c')
+    # ---------------- top band
+    band_y, band_h = 158, 254
     # lead card
-    box(16, 156, 436, 222)
-    sc_hero(22, 162, 424, 100)
-    badge(38, 178, 1)
-    rect(22, 246, 424, 15, (38, 34, 30))
-    chip(26, 248.5, "CONFIRMED", 1.0)
-    text(442, 250, "AP · AL JAZEERA", 1.05, (255, 255, 255), True, "r")
-    para(24, 268, "BLAST BESIDE SCHOOL IN KUNAR KILLS 10, WOUNDS 110", 2.35, INK, 30, 19, True, 2)
-    para(24, 308, "EXPLOSION AT A MINING-EXPLOSIVES DEPOT BESIDE SHAGAI MIDDLE SCHOOL, ASADABAD, AT 05:30 UTC. MOST KILLED AND WOUNDED WERE STUDENTS.", 1.5, INK, 47, 12.5, False, 3)
-    rect(22, 348, 424, 24, (246, 226, 216))
-    text(28, 352, "TOLL: 10 DEAD, ~110 WOUNDED — INTERIOR MINISTRY VIA AP.", 1.3, DRED, True)
-    text(28, 363, "EARLY REPORTS SAID 7 DEAD AND 90+ WOUNDED.", 1.3, DRED, False)
-    # data card: Taiwan
-    box(462, 156, 252, 222)
-    text(474, 166, "2 · TAIWAN VOTES", 2.0, INK, True)
-    for r_ in range(2):
-        for i in range(11):
-            idx = r_ * 11 + i
-            c = RED if idx < 9 else (168, 172, 178)
-            rect(474 + i * 21.8, 190 + r_ * 22, 18, 18, c)
-    para(474, 240, "DPP (RED) WINS 9 OF 22 CHIEF POSTS — ITS BEST LOCAL SHOWING IN A DECADE.", 1.35, INK, 29, 11.5, False, 3)
-    text(474, 280, "KMT HOLDS TAIPEI", 1.6, INK, True)
-    para(474, 294, "MAYOR CHIANG WAN-AN RE-ELECTED OVER THE DPP'S PUMA SHEN.", 1.35, INK, 29, 11.5, False, 2)
-    text(474, 322, "REFERENDUM PASSES", 1.6, INK, True)
-    para(474, 336, "VOTERS BACK DROPPING THE 'NUCLEAR-FREE HOMELAND' POLICY.", 1.35, INK, 29, 11.5, False, 2)
-    chip(474, 362, "CONFIRMED", 0.95)
-    text(708, 365, "REUTERS · AP", 1.0, MUT, True, "r")
+    lx, lw = MX, 430
+    cv.rect(lx, band_y, lw, band_h, PAPER)
+    cv.frame(lx, band_y, lw, band_h, INK, 1.4)
+    sc_lead(lx+8, band_y+8, lw-16, 88)
+    pin_badge(lx+19, band_y+19, 1)
+    chip(lx+lw-8-measure('CONFIRMED', 7.5, True)-9, band_y+12, 'CONFIRMED')
+    hy = band_y + 104
+    for ln in wrap("BLAST BESIDE SCHOOL IN KUNAR KILLS 10, WOUNDS 110", 20, True, lw-20):
+        text(lx+10, hy, ln, 20, INK, bold=True)
+        hy += 24
+    dy = hy + 4
+    for ln in wrap("An explosion at a depot storing mining explosives beside "
+                   "Shagai Middle School in Asadabad, at 05:30 UTC. Most of "
+                   "the dead and wounded were students.", 10, False, lw-20):
+        text(lx+10, dy, ln, 10, INK)
+        dy += 12.5
+    ty = dy + 5
+    for ln in wrap("TOLL: 10 DEAD, ~110 WOUNDED — INTERIOR MINISTRY VIA AP; "
+                   "EARLY REPORTS SAID 7 DEAD AND 90+ WOUNDED.", 9, True, lw-20):
+        text(lx+10, ty, ln, 9, DRED, bold=True)
+        ty += 11.5
+    text(lx+lw-10, band_y+band_h-13, "SOURCES: AP · AL JAZEERA", 7.5, GREY, align='r')
+    # taiwan card
+    tx, tw = 464, 230
+    cv.rect(tx, band_y, tw, band_h, PAPER)
+    cv.frame(tx, band_y, tw, band_h, INK, 1.4)
+    pin_badge(tx+11, band_y+15, 2, r=8)
+    text(tx+24, band_y+8, "TAIWAN VOTES", 14, INK, bold=True)
+    chip(tx+tw-8-measure('CONFIRMED', 7.5, True)-9, band_y+10, 'CONFIRMED')
+    # 22 chief-post squares: 9 red (DPP), 13 slate
+    sq, gap = 21, 4.6
+    gx, gy = tx+12, band_y+30
+    for i in range(22):
+        col_i, row_i = i % 6, i // 6
+        c = RED if i < 9 else (122, 134, 153)
+        cv.rect(gx + col_i*(sq+gap), gy + row_i*(sq+gap), sq, sq, c)
+    text(tx+12, gy+4*(sq+gap)+4, "DPP (RED) WINS 9 OF 22 POSTS", 9.5, INK, bold=True)
+    caps = ["DPP'S BEST LOCAL SHOWING IN A DECADE.",
+            "KMT HOLDS TAIPEI: MAYOR CHIANG WAN-AN RE-ELECTED OVER THE DPP.",
+            "REFERENDUM PASSES: 'NUCLEAR-FREE HOMELAND' DROPPED."]
+    cy = gy + 4*(sq+gap) + 19
+    for cap in caps:
+        for ln in wrap(cap, 9, False, tw-24):
+            text(tx+12, cy, ln, 9, INK)
+            cy += 11.5
+        cy += 3
+    text(tx+tw-10, band_y+band_h-13, "REUTERS · AP", 7.5, GREY, align='r')
     # map card
-    box(724, 156, 284, 222)
-    text(736, 166, "WHERE IT HAPPENED", 1.9, INK, True)
-    draw_map(730, 186, 272, 168)
-    text(736, 360, "14 NUMBERED STORIES PINNED TO THE MAP", 1.15, MUT, True)
-    # numbers strip
-    box(16, 386, 992, 34, TAN, LINE)
-    nums = [("10", "KILLED AT KUNAR SCHOOL"), ("$13.1BN", "BLACK FRIDAY ONLINE SALES"),
-            ("1,246", "DRONES MOSCOW CLAIMS DOWNED"), ("18-3", "TRIBUNAL REFUSES OIL FREEZE"),
-            ("114.81", "MALININ SKATING WORLD RECORD")]
-    for i, (num, cap) in enumerate(nums):
-        nx = 30 + i * 197
-        text(nx, 391, num, 2.7, RED, True)
-        text(nx, 409.5, cap, 1.05, INK, True)
-    # ---- pictured cards ----
-    for idx, (n, lab, head, det, src) in enumerate(CARDS):
-        col = idx % 6; row = idx // 6
-        x = 16 + col * 166.8; y = 430 + row * 120
-        box(x, y, 158, 112)
-        SCENES[n](x + 4, y + 4, 150, 42)
-        badge(x + 15, y + 15, n)
-        rect(x + 4, y + 37, 150, 9, (38, 34, 30))
-        cw = chip(x + 6, y + 37.8, lab, 0.78)
-        text(x + 151, y + 38.8, src, 0.82, (255, 255, 255), True, "r")
-        para(x + 5, y + 50, head, 1.8, INK, 13, 13.5, True, 2)
-        para(x + 5, y + 81, det, 1.25, (52, 48, 42), 20, 10, False, 3)
-    # ---- briefs ----
-    rect(16, 676, 992, 1, LINE)
-    text(16, 684, "ALSO ON SATURDAY — 26 MORE STORIES", 1.9, INK, True)
-    text(1008, 686, "EVERY LINE DATED 28 NOV", 1.3, RED, True, "r")
-    cols = [16, 350, 684]
-    per = [BRIEFS[0:9], BRIEFS[9:18], BRIEFS[18:26]]
-    for ci, col_items in enumerate(per):
-        bx = cols[ci]
-        for ri, (lab, txt) in enumerate(col_items):
-            by = 708 + ri * 25.5
-            cw = chip(bx, by, lab, 1.0)
-            first_cap = int((318 - cw - 5) / 7.8)
-            words = txt.split()
-            l1, cur = [], ""
-            for wd in words:
-                if len(cur) + (1 if cur else 0) + len(wd) <= first_cap: cur = (cur + " " + wd).strip()
-                else: break
-            l1 = cur
-            rest = txt[len(l1):].strip()
-            text(bx + cw + 5, by + 1.8, l1, 1.3, INK, True)
-            if rest: text(bx, by + 13.5, rest[:40], 1.3, INK, False)
-    # ---- date check + legend ----
-    box(16, 938, 992, 76)
-    text(28, 946, "DATE CHECK — LEFT OUT, WITH THEIR REAL DATES", 1.45, RED, True)
-    para(28, 961, "US STRIKE ON THE PACIFIC ARCHER, GULF OF OMAN — THU 26 NOV · HOUTHI HIT ON JAZAN REFINERY — 26 NOV · MSF GAZA CLINIC STRUCK FRI NIGHT 27 NOV (SATURDAY FALLOUT: CARD 5) · NIZHYN STRIKE — FRI 27 NOV, TOLL CONFIRMED SAT · EU BUDGET SUMMIT FAILURE — FRI 27 NOV · ESA HERA/DART IMAGES — 25 NOV · ECUADOR FLOOD TOLL OF 34 COUNTS DEATHS SINCE AUGUST.", 1.2, INK, 87, 10.5, False, 5)
-    text(664, 946, "HOW SURE ARE WE?", 1.45, RED, True)
-    leg = [("OFFICIAL", "AUTHORITY'S OWN WORD"), ("CONFIRMED", "2+ OUTLETS AGREE"),
-           ("REPORTED", "ONE OUTLET / WITNESSES"), ("CLAIM", "ONE SIDE, UNVERIFIED"),
-           ("PENDING", "STILL TO HAPPEN"), ("FORECAST", "A WARNING, NOT AN EVENT")]
-    for i, (lab, dfn) in enumerate(leg):
-        ly = 959 + (i % 3) * 17
-        lx = 664 + (i // 3) * 172
-        rect(lx, ly + 1, 8, 8, CHIP[lab])
-        text(lx + 12, ly, lab, 1.18, INK, True)
-        text(lx + 12, ly + 9, dfn, 0.92, MUT, False)
+    mxp, mwp = 706, W-MX-706
+    cv.rect(mxp, band_y, mwp, band_h, PAPER)
+    cv.frame(mxp, band_y, mwp, band_h, INK, 1.4)
+    text(mxp+10, band_y+8, "WHERE IT HAPPENED", 13, INK, bold=True)
+    draw_map(mxp+8, band_y+30, mwp-16, 188)
+    text(mxp+mwp/2, band_y+band_h-16, "14 NUMBERED STORIES PINNED TO THE MAP",
+         8.5, GREY, align='c')
+    # ---------------- day in numbers
+    ny = 420
+    cv.line(MX, ny-4, W-MX, ny-4, 1.2, LGREY)
+    cell = PW / 5
+    for i, (num, lab) in enumerate(NUMBERS):
+        cx = MX + cell*i + cell/2
+        text(cx, ny+2, num, 21, RED, bold=True, align='c')
+        text(cx, ny+30, lab, 7.5, GREY, align='c')
+        if i:
+            cv.line(MX + cell*i, ny+2, MX + cell*i, ny+38, 1.0, LGREY)
+    cv.line(MX, ny+44, W-MX, ny+44, 1.2, LGREY)
+    # ---------------- pictured cards
+    gy0 = 468
+    cw4 = (PW - 3*10) / 4
+    ch4 = 106
+    for idx, (head, label, src, detail) in enumerate(CARDS):
+        col_i, row_i = idx % 4, idx // 4
+        x = MX + col_i*(cw4+10)
+        y = gy0 + row_i*(ch4+5)
+        cv.rect(x, y, cw4, ch4, PAPER)
+        cv.frame(x, y, cw4, ch4, LGREY, 1.0)
+        SCENES[idx](x+1, y+1, cw4-2, 35)
+        pin_badge(x+10.5, y+10.5, idx+3, r=7.6)
+        chip(x+cw4-3-measure(label, 6.8, True)-8, y+3, label, size=6.8)
+        hlines = wrap(head, 12, True, cw4-12)
+        hy2 = y + 40
+        for ln in hlines[:2]:
+            text(x+6, hy2, ln, 12, INK, bold=True)
+            hy2 += 14.5
+        dy2 = hy2 + 1
+        maxdet = 2 if len(hlines) > 1 else 3
+        for ln in wrap(detail, 9, False, cw4-12)[:maxdet]:
+            if dy2 > y + ch4 - 24: break
+            text(x+6, dy2, ln, 9, INK)
+            dy2 += 11.5
+        text(x+6, y+ch4-11, src, 7.5, GREY)
+    # ---------------- briefs
+    by = 806
+    text(MX, by, "ALSO ON SATURDAY", 14, DRED, bold=True)
+    text(W-MX, by+3, "EVERY LINE DATED 28 NOV", 8.5, GREY, align='r')
+    cv.line(MX, by+19, W-MX, by+19, 1.2, LGREY)
+    cols_x = [MX, 352, 682]
+    col_w = 320
+    per = [9, 8, 8]
+    bi = 0
+    for ci in range(3):
+        yy = by + 28
+        for _ in range(per[ci]):
+            head, label, src = BRIEFS[bi]; bi += 1
+            cv.rect(cols_x[ci], yy+2.5, 6.5, 6.5, LBL_COL[label])
+            hx = cols_x[ci] + 11
+            avail = col_w - 11
+            sw = measure(src, 7.2, False)
+            hsz = 9.0
+            while hsz > 7.4 and measure(head, hsz, True) + 6 + sw > avail:
+                hsz -= 0.5
+            hw = measure(head, hsz, True)
+            text(hx, yy, head, hsz, INK, bold=True)
+            if hw + 6 + sw <= avail:
+                text(hx + hw + 6, yy+1, src, 7.2, GREY)
+            yy += 13
+    # ---------------- bottom band
+    bot = 956
+    cv.line(MX, bot-4, W-MX, bot-4, 1.2, LGREY)
+    text(MX, bot, "DATE CHECK — LEFT OUT, WITH THEIR REAL DATES", 9.5, DRED, bold=True)
+    dc = ("US STRIKE ON THE PACIFIC ARCHER, GULF OF OMAN — THU 26 NOV · HOUTHI HIT "
+          "ON JAZAN REFINERY — 26 NOV · MSF GAZA CLINIC STRUCK FRI NIGHT 27 NOV "
+          "(SATURDAY FALLOUT: CARD 5) · NIZHYN STRIKE — FRI 27 NOV · EU BUDGET "
+          "SUMMIT FAILURE — FRI 27 NOV · ESA HERA/DART IMAGES — 25 NOV · ECUADOR "
+          "FLOOD TOLL OF 34 COUNTS DEATHS SINCE AUGUST.")
+    dy3 = bot + 14
+    for ln in wrap(dc, 8.2, False, 620):
+        text(MX, dy3, ln, 8.2, INK)
+        dy3 += 10.8
+    # legend, two columns
+    leg_x = 662
+    text(leg_x, bot, "HOW SURE ARE WE?", 9.5, INK, bold=True)
+    items = [('OFFICIAL', "AUTHORITY'S WORD"), ('CONFIRMED', "2+ OUTLETS AGREE"),
+             ('REPORTED', "ONE OUTLET"), ('CLAIM', "ONE SIDE ONLY"),
+             ('PENDING', "STILL TO COME"), ('FORECAST', "WARNING ONLY")]
+    for i, (lab, dfn) in enumerate(items):
+        col_i, row_i = i % 2, i // 2
+        xx = leg_x + col_i*172
+        yy = bot + 15 + row_i*15
+        cv.rect(xx, yy+1.5, 7, 7, LBL_COL[lab])
+        text(xx+11, yy, lab, 8.5, INK, bold=True)
+        lw2 = measure(lab, 8.5, True)
+        text(xx+13+lw2, yy+0.5, "· " + dfn, 7.8, GREY)
+
+build()
+
+# ---------------------------------------------------------------- output
+def downscale():
+    out = bytearray(W * H * 3)
+    buf = cv.buf
+    for oy in range(H):
+        r0 = (2*oy) * CW * 3
+        r1 = (2*oy+1) * CW * 3
+        orow = oy * W * 3
+        for ox in range(W):
+            i0 = r0 + 2*ox*3; i1 = r1 + 2*ox*3; io = orow + ox*3
+            for c in range(3):
+                out[io+c] = (buf[i0+c] + buf[i0+c+3] + buf[i1+c] + buf[i1+c+3]) >> 2
+    return bytes(out)
+
+def png_bytes(rgb):
+    raw = bytearray()
+    stride = W * 3
+    for y in range(H):
+        raw.append(0)
+        raw += rgb[y*stride:(y+1)*stride]
+    def chunk(typ, data):
+        c = struct.pack('>I', len(data)) + typ + data
+        return c + struct.pack('>I', zlib.crc32(typ + data) & 0xffffffff)
+    ihdr = struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) +
+            chunk(b'IDAT', zlib.compress(bytes(raw), 6)) + chunk(b'IEND', b''))
+
+def add_grain(rgb):
+    """Very subtle deterministic print grain on the final image, applied in
+    2x2 blocks (a whisper of newsprint texture, far lighter than V1's)."""
+    state = 987654321
+    stride = W * 3
+    for by in range(0, H, 2):
+        for bx in range(0, W, 2):
+            state = (state * 1103515245 + 12345) & 0x7fffffff
+            r = (state >> 9) % 16
+            if r < 4: d = -1
+            elif r >= 12: d = 1
+            else: d = 0
+            if not d:
+                continue
+            for yy in (by, by+1):
+                base = yy * stride + bx * 3
+                for xx in range(2):
+                    i = base + xx * 3
+                    rgb[i] = min(255, max(0, rgb[i] + d))
+                    rgb[i+1] = min(255, max(0, rgb[i+1] + d))
+                    rgb[i+2] = min(255, max(0, rgb[i+2] + d))
 
 def main():
-    page()
-    # downscale 2x2 box + deterministic grain
-    out = bytearray(FW * FH * 3)
-    state = 123456789
-    for fy in range(FH):
-        r0 = (fy * 2) * W * 3; r1 = r0 + W * 3
-        orow = fy * FW * 3
-        for fx in range(FW):
-            i0 = r0 + fx * 6; i1 = r1 + fx * 6
-            state = (state * 1103515245 + 12345) & 0x7FFFFFFF
-            d = state % (2 * NOISE + 1) - NOISE
-            o = orow + fx * 3
-            for ch in range(3):
-                v = (buf[i0 + ch] + buf[i0 + 3 + ch] + buf[i1 + ch] + buf[i1 + 3 + ch]) // 4 + d
-                out[o + ch] = 0 if v < 0 else (255 if v > 255 else v)
-    raw = bytearray()
-    for fy in range(FH):
-        raw.append(0)
-        raw += out[fy * FW * 3:(fy + 1) * FW * 3]
-    comp = zlib.compress(bytes(raw), 9)
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", FW, FH, 8, 2, 0, 0, 0)) + chunk(b"IDAT", comp) + chunk(b"IEND", b"")
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(outdir, exist_ok=True)
-    path = os.path.join(outdir, "entry.png")
-    with open(path, "wb") as f:
-        f.write(png)
-    print("wrote", path, len(png), "bytes")
+    outdir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/tmp')
+    rgb = bytearray(downscale())
+    add_grain(rgb)
+    data = png_bytes(bytes(rgb))
+    path = os.path.join(outdir, 'entry.png')
+    with open(path, 'wb') as f:
+        f.write(data)
+    print('wrote %s %d bytes' % (path, len(data)))
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
